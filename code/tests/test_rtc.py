@@ -2108,7 +2108,7 @@ class TestAckSnooze(RtcCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "", "交互命令 stdout 必须为空")
         w = self.window("wake")
-        self.assertEqual(w["state"], "acked")
+        self.assertEqual(w["state"], "pending", "推迟后新时刻必须还能再响，不能直接终态 acked")
         self.assertEqual(w["start"], "2026-11-10T07:30:00+08:00")
         self.assertEqual(w["end"], "2026-11-10T07:55:00+08:00")
         # 已投递的这一次不回退：fireCount / lastFiredAt 保留
@@ -2162,6 +2162,21 @@ class TestAckSnooze(RtcCase):
         snooze_audit = [e for e in self.audit_events() if e["action"] == "snooze"]
         self.assertEqual(len(snooze_audit), 1)
         self.assertEqual([k for k, _ in self.snooze_events()], ["snooze"])
+
+    def test_snoozed_slot_fires_at_new_time_once(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+
+        rc, out, err = self.cli("due", now="2026-11-10T07:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotEqual(out, "", "推迟到的新时刻必须重新投递")
+        w = self.window("wake")
+        self.assertEqual(w["fireCount"], 2, "新槽再响一次，旧投递证据保留")
+
+        rc, out2, _ = self.cli("due", now="2026-11-10T07:31:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out2, "", "同一新槽不得重复投递")
 
     def test_old_slot_does_not_refire_after_snooze(self):
         self.cli("plan", now="2026-11-10T06:00:00+08:00")
@@ -2229,7 +2244,7 @@ class TestAckSnooze(RtcCase):
         rc, _, err = self.cli("ack", "--window", "wake", "--snooze", "10", now="2026-11-10T06:55:00+08:00")
         self.assertEqual(rc, 0, err)
         w = self.window("wake")
-        self.assertEqual(w["state"], "acked")
+        self.assertEqual(w["state"], "pending", "从未响过的窗口推迟后仍应等待新时刻")
         self.assertEqual(w["start"], "2026-11-10T07:10:00+08:00")
         self.assertEqual(w["end"], "2026-11-10T07:35:00+08:00")
         self.assertEqual(w["fireCount"], 0)

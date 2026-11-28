@@ -2476,7 +2476,12 @@ def cmd_ack(args: argparse.Namespace) -> int:
         hit["snoozeStep"] = snooze_min
         hit["snoozedAt"] = now.isoformat()
 
-    hit["state"] = "acked"
+    if snooze_min is not None:
+        # 推迟不是“确认完成”：新时刻仍要再响一次，所以回到 pending；
+        # 已发生的投递证据（fireCount / ackedAt / 历史 / 审计）原样保留，不清零。
+        hit["state"] = "pending"
+    else:
+        hit["state"] = "acked"
     hit["ackedAt"] = now.isoformat()
     hit["ackText"] = args.text or ""
     if args.source:
