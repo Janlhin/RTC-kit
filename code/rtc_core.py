@@ -3465,6 +3465,13 @@ def _cmd_cancel_undo(args: argparse.Namespace) -> int:
     if hit is None:
         print(f"cancel: 账本里已没有 {args.window} 这次提醒，不能凭空恢复", file=sys.stderr)
         return 4
+    routine_w = next((w for w in routine.get("alarmWindows", []) if w.get("id") == args.window), None)
+    if routine_w is None or routine_w.get("disabled"):
+        print(
+            f"cancel: {args.window} 已被 disable 永久停用或从时刻表移除；撤销取消不能复活它",
+            file=sys.stderr,
+        )
+        return 4
     if hit.get("state") != "cancelled":
         print(
             f"cancel: {args.window} 当前状态 {hit.get('state')}，不是取消状态，没有可撤销的取消",

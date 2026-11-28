@@ -225,6 +225,23 @@ class TestCancelUndo(unittest.TestCase):
         self.assertEqual(self.window("tea")["state"], "cancelled")
         self.assertFalse(any(e["action"] == "cancel-undo" for e in self.events()))
 
+    def test_undo_after_disable_does_not_revive(self):
+        """cancel → disable → undo：disable 是更晚的永久终态，undo 必须拒绝。"""
+        self._plan_fire_cancel()
+        rc, _, err = self.cli("disable", "--window", "tea", now=f"{DAY}T15:05:30+08:00")
+        self.assertEqual(rc, 0, err)
+
+        rc, out, err = self.cli("cancel", "--window", "tea", "--undo", now=f"{DAY}T15:06:00+08:00")
+        self.assertEqual(rc, 4, "后来 disable 已覆盖取消痕迹，undo 必须失败")
+        self.assertEqual(out, "")
+        self.assertIn("disable", err)
+        self.assertEqual(self.window("tea")["state"], "cancelled", "账本不得复活")
+        self.assertFalse(any(e["action"] == "cancel-undo" for e in self.events()))
+
+        rc, out, _ = self.cli("due", now=f"{DAY}T15:10:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "", "永久停用后 due 不能响")
+
     def test_undo_missing_ledger_occurrence_fails(self):
         """痕迹还在，但今天账本里已没有这次实例：拒绝凭空造窗口。"""
         self._plan_fire_cancel()
