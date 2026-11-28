@@ -24,6 +24,7 @@ import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 UID_DOMAIN = "rtc-kit"
 DEFAULT_OWNER = "self"
@@ -101,11 +102,52 @@ def compose_local_iso(day: str, hhmm: str, offset: str = DEFAULT_OFFSET) -> str:
     return datetime.combine(d, t, tzinfo=_parse_offset(offset)).isoformat()
 
 
-def rrule_for_window(w: dict[str, Any]) -> str | None:
+def _load_zone(tzid: str | None) -> ZoneInfo | None:
+    if not tzid:
+        return None
+    try:
+        return ZoneInfo(tzid)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _compose_template_iso(
+    day: str, hhmm: str, offset: str, tzid: str | None = None
+) -> tuple[str, str | None]:
+    """模板投影时刻：配置了可加载 IANA 时区时按其当日偏移计算，否则退回固定偏移。"""
+    zi = _load_zone(tzid)
+    if zi is not None:
+        d = date.fromisoformat(day)
+        t = time.fromisoformat(hhmm)
+        return datetime.combine(d, t, tzinfo=zi).isoformat(), tzid
+    return compose_local_iso(day, hhmm, offset), None
+
+
+def _until_date_time(until: str, offset: str, tzid: str | None = None) -> str:
+    """``validUntil``（``YYYY-MM-DD``）→ 当日 23:59:59 带偏移的 RRULE UNTIL 时刻。
+
+    P3 展开器只认 date-time；date-only ``UNTIL=YYYYMMDD`` 会被兜成当天 00:00:00，
+    截止日当天的晚间实例会被误判过期。取当日收尾时刻，保证截止日当天实例仍落在
+    窗口内、次日实例起不再排。日期解析失败时退回旧的 date-only 形态，不抛栈。
+    """
+    try:
+        d = date.fromisoformat(until)
+    except ValueError:
+        return until.replace("-", "")
+    zi = _load_zone(tzid)
+    tz = zi if zi is not None else _parse_offset(offset)
+    dt = datetime.combine(d, time(23, 59, 59), tzinfo=tz)
+    return dt.strftime("%Y%m%dT%H%M%S%z")
+
+
+def rrule_for_window(
+    w: dict[str, Any], *, tz_offset: str = DEFAULT_OFFSET, tzid: str | None = None
+) -> str | None:
     """旧窗口 → RFC 5545 RRULE 字符串；一次性窗口返回 ``None``。
 
     只覆盖旧模型能表达的 DAILY / WEEKLY + BYDAY；YEARLY / MONTHLY / INTERVAL /
-    BYSETPOS 等由后续 phase 接入。``validUntil`` 收敛为 ``UNTIL``。
+    BYSETPOS 等由后续 phase 接入。``validUntil`` 收敛为 ``UNTIL``，且按事件时区
+    产出 date-time（当日 23:59:59 + 偏移），不用 date-only。
     """
     if w.get("oneOff"):
         return None
@@ -126,7 +168,7 @@ def rrule_for_window(w: dict[str, Any]) -> str | None:
 
     until = w.get("validUntil")
     if until:
-        parts.append(f"UNTIL={str(until).replace('-', '')}")
+        parts.append(f"UNTIL={_until_date_time(str(until), tz_offset, tzid)}")
     return ";".join(parts)
 
 
@@ -161,6 +203,7 @@ def map_window(
     *,
     as_of: date,
     tz_offset: str = DEFAULT_OFFSET,
+    tzid: str | None = None,
     ledger_date: str | None = None,
     existing_uid: str | None = None,
     now: datetime | None = None,
@@ -174,15 +217,21 @@ def map_window(
     """
     stamp = (now or datetime.now().astimezone()).isoformat()
     kind = _kind(w, ledger)
+    event_tzid: str | None = None
 
     if ledger and ledger.get("start"):
         start = str(ledger["start"])
         end = str(ledger.get("end") or ledger["start"])
     else:
         day = str(w.get("validFrom") or as_of.isoformat())
-        end_day = str(w.get("validUntil") or day)
-        start = compose_local_iso(day, str(w.get("start") or "09:00"), tz_offset)
-        end = compose_local_iso(end_day, str(w.get("end") or w.get("start") or "09:00"), tz_offset)
+        start_hhmm = str(w.get("start") or "09:00")
+        end_hhmm = str(w.get("end") or start_hhmm)
+        start, event_tzid = _compose_template_iso(day, start_hhmm, tz_offset, tzid)
+        end_day = day
+        # validUntil 是循环寿命，不是每次 occurrence 的结束日；跨夜才顺延一天。
+        if end_hhmm < start_hhmm:
+            end_day = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+        end, _ = _compose_template_iso(end_day, end_hhmm, tz_offset, tzid)
 
     deadline = w.get("dueDate") or (ledger or {}).get("dueDate") or None
 
@@ -191,12 +240,19 @@ def map_window(
         "kind": kind,
         "start": start,
         "end": end,
-        "rrule": None if kind == "once" else rrule_for_window(w),
+        "rrule": None if kind == "once" else rrule_for_window(w, tz_offset=tz_offset, tzid=tzid),
         "owner": DEFAULT_OWNER,
         "deadline": str(deadline) if deadline else None,
         "status": _status(w, ledger),
         "reminderPolicy": {"preRemind": None, "ddlLadder": None, "snooze": None},
         "aliases": _aliases(w, ledger),
+        "summary": str(w.get("label") or w.get("id") or "") or None,
+        "categories": None,
+        "tzid": event_tzid,
+        "dtstamp": stamp,
+        "unknown": None,
+        "rev": 0,
+        "crossYear": None,
         "createdAt": stamp,
         "updatedAt": stamp,
         "source": {"routineId": str(w.get("id") or ""), "ledgerDate": ledger_date},
@@ -248,14 +304,19 @@ def get_event(envelope: dict[str, Any], uid: str) -> dict[str, Any] | None:
 
 
 def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
-    """按 uid 落一条事件，并刷新旧 id → uid 正向别名索引。"""
+    """按 uid 落一条事件，并刷新旧 id → uid 正向别名索引。
+
+    同一 uid 再次写入视为一次修订：``rev`` 在旧值上 +1；新事件 ``rev`` 缺省 0。
+    """
     events = envelope.setdefault("events", [])
     uid = str(event["uid"])
     for i, existing in enumerate(events):
         if existing.get("uid") == uid:
+            event["rev"] = int(existing.get("rev") or 0) + 1
             events[i] = event
             break
     else:
+        event.setdefault("rev", 0)
         events.append(event)
     aliases = envelope.setdefault("aliases", {})
     for alias in event.get("aliases") or []:

@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -172,6 +172,38 @@ class TestEventSchema(_WorkspaceCase):
         errs = list(jsonschema.Draft202012Validator(schema).iter_errors(env))
         self.assertTrue(errs, "非 RFC 5545 风格 uid 必须被拒")
 
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_roundtrip_fields_validate(self):
+        import jsonschema
+
+        schema = json.loads(EVENT_SCHEMA.read_text(encoding="utf-8"))
+        env = self._envelope()
+        ev = env["events"][0]
+        ev.update(
+            {
+                "summary": "起床",
+                "categories": ["routine", "morning"],
+                "tzid": "Asia/Shanghai",
+                "dtstamp": "2026-11-30T06:00:00+08:00",
+                "unknown": {"X-RTC-ORIGINAL-SEQLABEL": "保留原样"},
+                "rev": 3,
+                "crossYear": False,
+            }
+        )
+        validator = jsonschema.Draft202012Validator(schema)
+        errs = list(validator.iter_errors(env))
+        self.assertEqual(errs, [], f"往返字段不该被契约拒绝：{errs[:1]}")
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_rejects_negative_rev(self):
+        import jsonschema
+
+        schema = json.loads(EVENT_SCHEMA.read_text(encoding="utf-8"))
+        env = self._envelope()
+        env["events"][0]["rev"] = -1
+        errs = list(jsonschema.Draft202012Validator(schema).iter_errors(env))
+        self.assertTrue(errs, "rev 为负必须被拒")
+
 
 class TestWindowProjection(unittest.TestCase):
     def setUp(self):
@@ -206,7 +238,30 @@ class TestWindowProjection(unittest.TestCase):
             "dateTypes": ["workday"],
             "validUntil": "2027-01-31",
         }
-        self.assertEqual(events.rrule_for_window(w), "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;UNTIL=20270131")
+        self.assertEqual(
+            events.rrule_for_window(w),
+            "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;UNTIL=20270131T235959+0800",
+        )
+
+    def test_until_is_date_time_and_keeps_last_day_evening(self):
+        w = {
+            "id": "wake",
+            "start": "07:00",
+            "end": "07:25",
+            "dateTypes": ["workday"],
+            "validUntil": "2026-11-30",
+        }
+        rrule = events.rrule_for_window(w, tz_offset="+08:00")
+        self.assertIn("UNTIL=20261130T235959+0800", rrule)
+
+        until = next(p.split("=", 1)[1] for p in rrule.split(";") if p.startswith("UNTIL="))
+        until_dt = datetime.strptime(until, "%Y%m%dT%H%M%S%z")
+        shanghai = timezone(timedelta(hours=8))
+        evening_of_last_day = datetime(2026, 11, 30, 20, 0, tzinfo=shanghai)
+        evening_of_next_day = datetime(2026, 12, 1, 20, 0, tzinfo=shanghai)
+        # 截止日当天 20:00 实例仍落在窗口内；次日 20:00 实例已超出 UNTIL。
+        self.assertLessEqual(evening_of_last_day, until_dt)
+        self.assertGreater(evening_of_next_day, until_dt)
 
     def test_rrule_all_week_falls_back_to_daily_and_dedupes(self):
         w = {"id": "drink", "start": "15:00", "end": "15:10", "dateTypes": ["workday", "weekend"]}
@@ -226,6 +281,46 @@ class TestWindowProjection(unittest.TestCase):
     def test_invalid_offset_falls_back_to_eight(self):
         iso = events.compose_local_iso("2026-11-30", "09:00", "not-an-offset")
         self.assertTrue(iso.endswith("+08:00"))
+
+    def test_template_keeps_configured_iana_timezone(self):
+        w = {
+            "id": "standup",
+            "start": "09:00",
+            "end": "09:10",
+            "dateTypes": ["workday"],
+            "validFrom": "2026-07-01",
+            "validUntil": "2026-07-31",
+        }
+        ev = events.map_window(w, as_of=self.as_of, tz_offset="+08:00", tzid="America/Los_Angeles")
+        self.assertEqual(ev["tzid"], "America/Los_Angeles")
+        self.assertEqual(ev["start"], "2026-07-01T09:00:00-07:00", "7 月洛杉矶必须是 -07:00，不是 +08:00")
+        self.assertIn("UNTIL=20260731T235959-0700", ev["rrule"])
+
+    def test_valid_until_is_recurrence_lifetime_not_duration(self):
+        w = {
+            "id": "daily",
+            "start": "09:00",
+            "end": "09:10",
+            "dateTypes": ["workday", "weekend"],
+            "validFrom": "2026-07-01",
+            "validUntil": "2026-07-31",
+        }
+        ev = events.map_window(w, as_of=self.as_of)
+        self.assertEqual(ev["start"], "2026-07-01T09:00:00+08:00")
+        self.assertEqual(ev["end"], "2026-07-01T09:10:00+08:00", "DTEND 不应被拉长到 validUntil 那天")
+        self.assertIn("UNTIL=20260731T235959+0800", ev["rrule"])
+
+    def test_overnight_template_ends_next_day(self):
+        w = {
+            "id": "night",
+            "start": "22:00",
+            "end": "02:00",
+            "dateTypes": ["workday", "weekend"],
+            "validFrom": "2026-07-01",
+        }
+        ev = events.map_window(w, as_of=self.as_of)
+        self.assertEqual(ev["start"], "2026-07-01T22:00:00+08:00")
+        self.assertEqual(ev["end"], "2026-07-02T02:00:00+08:00")
 
     def test_workday_recurring_rrule(self):
         w = {"id": "wake", "start": "07:00", "end": "07:25", "dateTypes": ["workday"]}
@@ -297,6 +392,39 @@ class TestWindowProjection(unittest.TestCase):
             self.assertEqual(len(events.all_events(reloaded)), 1)
             self.assertEqual(events.find_uid(reloaded, "wake"), ev["uid"])
             self.assertEqual(events.get_event(reloaded, ev["uid"])["uid"], ev["uid"])
+
+    def test_projection_emits_roundtrip_fields(self):
+        w = {"id": "wake", "label": "起床", "start": "07:00", "end": "07:25", "dateTypes": ["workday"]}
+        ev = events.map_window(w, as_of=self.as_of)
+        self.assertEqual(ev["summary"], "起床")
+        self.assertIsNone(ev["categories"])
+        self.assertIsNone(ev["tzid"])
+        self.assertIsNone(ev["unknown"])
+        self.assertIsNone(ev["crossYear"])
+        self.assertEqual(ev["rev"], 0)
+        self.assertTrue(ev["dtstamp"])
+
+    def test_summary_falls_back_to_id_without_label(self):
+        w = {"id": "drink", "start": "15:00", "end": "15:10"}
+        ev = events.map_window(w, as_of=self.as_of)
+        self.assertEqual(ev["summary"], "drink")
+
+    def test_rev_increments_on_reupsert_and_survives_round_trip(self):
+        env = events.empty_envelope()
+        w = {"id": "wake", "label": "起床", "start": "07:00", "end": "07:25", "dateTypes": ["workday"]}
+        ev = events.map_window(w, as_of=self.as_of)
+        events.upsert_event(env, ev)
+        self.assertEqual(events.get_event(env, ev["uid"])["rev"], 0)
+
+        # 同一 uid 再次写入 = 一次修订，rev +1。
+        events.upsert_event(env, events.get_event(env, ev["uid"]))
+        self.assertEqual(events.get_event(env, ev["uid"])["rev"], 1)
+        events.upsert_event(env, events.get_event(env, ev["uid"]))
+        self.assertEqual(events.get_event(env, ev["uid"])["rev"], 2)
+
+        # JSON 往返后 rev 守恒，不被重新投影清零。
+        reloaded = json.loads(json.dumps(env, ensure_ascii=False))
+        self.assertEqual(events.get_event(reloaded, ev["uid"])["rev"], 2)
 
     def test_corrupt_shadow_file_falls_back_to_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -414,6 +542,24 @@ class TestMigrationSkeleton(_WorkspaceCase):
         rc, _, err = self.migrate_cli("--rollback", str(backup))
         self.assertEqual(rc, 0, err)
         self.assertEqual(shadow.read_text(encoding="utf-8"), marker)
+
+    def test_rollback_aborts_when_events_backup_missing(self):
+        self.write_routine(_fixture_routine())
+        shadow = self.ws / "state" / "events.json"
+        shadow.parent.mkdir(parents=True, exist_ok=True)
+        marker = '{"version": 1, "events": [], "aliases": {}}\n'
+        shadow.write_text(marker, encoding="utf-8")
+
+        bd = self._backup_dir()
+        self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
+        backup = sorted(bd.iterdir())[0]
+        (backup / "events.json.bak").unlink()
+        before = hashlib.sha256(shadow.read_bytes()).hexdigest()
+
+        with self.assertRaises(FileNotFoundError) as ctx:
+            migrate.rollback(self.ws, backup)
+        self.assertIn("events.json.bak", str(ctx.exception))
+        self.assertEqual(hashlib.sha256(shadow.read_bytes()).hexdigest(), before, "中止后当前账本不得被删改")
 
     def test_old_files_untouched_after_apply(self):
         self.write_routine(_fixture_routine())
