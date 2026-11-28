@@ -146,10 +146,17 @@ def _resolve_event(envelope: dict[str, Any], uid: str | None, alias: str | None)
 
 
 def _save_envelope(ws: Path, envelope: dict[str, Any], digest: str | None) -> None:
-    """排他锁内复核摘要后原子落盘；摘要对不上抛 Conflict，不覆盖别人写入。"""
+    """排他锁内复核摘要后原子落盘；摘要对不上抛 Conflict，不覆盖别人写入。
+
+    ``digest is None`` 表示读取时账本还不存在；保存前若文件已被别的进程创建，
+    同样必须冲突，不能把空信封覆盖到别人的首条事件上。
+    """
     path = events.events_path(ws)
     with core._exclusive_file_lock(path):
-        if digest is not None and path.exists() and core.file_digest(path) != digest:
+        if digest is None:
+            if path.exists():
+                raise core.Conflict(f"{path.name} 在读取时不存在，保存前已被并发创建")
+        elif not path.exists() or core.file_digest(path) != digest:
             raise core.Conflict(f"{path.name} 在读取之后被改动过")
         events.save_events(ws, envelope)
 

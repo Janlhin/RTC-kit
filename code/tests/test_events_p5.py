@@ -237,6 +237,26 @@ class TestEventCreate(_WorkspaceCase):
         )
         self.assertEqual(rc, 3, err)
 
+    def test_create_racing_absent_ledger_does_not_drop_first_event(self):
+        """读取时账本不存在、保存前别人已建首条：必须冲突，不能空账本覆盖。"""
+        stale = events.empty_envelope()
+        winner = events.empty_envelope()
+        events.upsert_event(
+            winner,
+            events.map_window(
+                {"id": "writer-b", "start": "09:00", "end": "09:05"},
+                as_of=date(2026, 11, 30),
+            ),
+        )
+        events.save_events(self.ws, winner)
+
+        with self.assertRaises(core.Conflict):
+            event_cmd._save_envelope(self.ws, stale, None)
+
+        disk = self.load()
+        self.assertEqual(len(events.all_events(disk)), 1)
+        self.assertEqual(events.all_events(disk)[0]["source"]["routineId"], "writer-b")
+
 
 class TestEventEditCompleteCancel(_WorkspaceCase):
     def test_edit_partial_update_persists_old_new_audit(self):
