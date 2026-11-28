@@ -198,6 +198,15 @@ class TestExpandWeekly(unittest.TestCase):
             ],
         )
 
+    def test_wkst_sunday_orders_candidates_by_week(self):
+        # 周起点是周日时，SU 在本周内排在 MO 前面；不能按周一基准的星期号排。
+        ds = _dt(2026, 11, 22, 9, 0)
+        out = expand_occurrences(ds, parse_rrule("FREQ=WEEKLY;WKST=SU;BYDAY=SU,MO;COUNT=4"))
+        self.assertEqual(
+            [o.strftime("%Y-%m-%d %a") for o in out],
+            ["2026-11-22 Sun", "2026-11-23 Mon", "2026-11-29 Sun", "2026-11-30 Mon"],
+        )
+
 
 class TestExpandMonthly(unittest.TestCase):
     def test_bymonthday_minus_one_last_day(self):
@@ -308,6 +317,15 @@ class TestBudget(unittest.TestCase):
             ds, parse_rrule("FREQ=DAILY;UNTIL=20261130T090000"), _dt(2026, 11, 28), _dt(2026, 12, 3)
         )
         self.assertEqual(_dates(out), ["2026-11-28 09:00", "2026-11-29 09:00", "2026-11-30 09:00"])
+
+    def test_until_boundary_inclusive_without_window_to(self):
+        # 不传 window_to 时，UNTIL 不能被当成半开查询上界，否则端点会被丢掉。
+        ds = _dt(2026, 11, 22, 9, 0, tz=UTC)
+        out = expand_occurrences(ds, parse_rrule("FREQ=DAILY;UNTIL=20261123T090000Z"))
+        self.assertEqual(
+            [o.isoformat() for o in out],
+            ["2026-11-22T09:00:00+00:00", "2026-11-23T09:00:00+00:00"],
+        )
 
     def test_until_utc_converted_to_dtstart_zone(self):
         ds = _dt(2026, 11, 25, 9, 0, tz=NY)
