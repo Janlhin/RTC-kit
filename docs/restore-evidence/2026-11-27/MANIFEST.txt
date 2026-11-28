@@ -37,7 +37,7 @@
 | 15-tree-ws.txt | 演练后工作区目录清单 | — | — |
 | 16-tree-target.txt | 备份目标目录清单 | — | — |
 | probe_zip.py | zip 条目核对脚本（Python 标准库 zipfile + hashlib） | — | — |
-| drill-driver.ps1 | 本次演练的 PowerShell 驱动脚本，可整段重跑 | — | — |
+| drill-driver.ps1 | 本次演练的 PowerShell 驱动脚本，需 `-Repo <仓库根>` 参数重跑 | — | — |
 
 ## 指纹汇总
 

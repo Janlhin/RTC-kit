@@ -1,5 +1,9 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Repo
+)
 $ErrorActionPreference = 'Continue'
-$repo = 'C:\Users\Janlhin\AppData\Local\DoubaoWork\User Data\Default\.doubaowork\agent_mode\workspace\.sessions\38456938345562882\agents\s_000K0UXppAb\rtc-99\repo'
+$repo = (Resolve-Path -LiteralPath $Repo).Path
 $py = Join-Path $repo '.venv\Scripts\python.exe'
 $rtc = Join-Path $repo 'code\rtc.py'
 $install = Join-Path $repo 'install.py'

@@ -67,13 +67,22 @@ $z.Dispose()
 
 ## 2. 验证 zip 本身没坏
 
-zip 写入时会回读做 CRC 校验，所以解压报错就是真坏了：
+`Expand-Archive` 解压成功**不等于** CRC 全过：它可能只把损坏的字节原样写出来。先用
+Python 的 `ZipFile.testzip()` 做一次显式 CRC 检查，再解压：
+
+```powershell
+python -c "import sys, zipfile; p=r'{{TARGET_DIR_1}}/RTC-20261116.zip'; z=zipfile.ZipFile(p); bad=z.testzip(); print('CRC OK' if bad is None else 'CRC BAD: '+bad); sys.exit(0 if bad is None else 1)"
+```
+
+输出 `CRC OK` 才能继续；输出 `CRC BAD: <条目名>` 说明这份 zip 不能用来恢复，换下一份。
+
+然后再解压：
 
 ```powershell
 Expand-Archive -LiteralPath "{{TARGET_DIR_1}}/RTC-20261116.zip" -DestinationPath "{{TEMP_DIR}}/rtc-restore" -Force
 ```
 
-`Expand-Archive` 不报错 = 全部条目 CRC 通过。想留个凭据就把哈希记下来：
+想留个凭据就把哈希记下来：
 
 ```powershell
 Get-FileHash -LiteralPath "{{TARGET_DIR_1}}/RTC-20261116.zip" -Algorithm SHA256
@@ -273,7 +282,7 @@ plan: 2026-11-27 workday 4 窗口 / 25 次，rev=1
 **backup（stdout）**：
 
 ```
-backup: C:\Users\Janlhin\AppData\Local\Temp\rtc-restore-drill-20261127\target\RTC-20261127.zip  8.9 KB（今天已存在，未覆盖）
+backup: {{TEMP_DIR}}\rtc-restore-drill-20261127\target\RTC-20261127.zip  8.9 KB（今天已存在，未覆盖）
 ```
 
 > 说明：`plan` 成功后已自动打过一份同名 zip，手动 `backup --to` 这次看到的是
