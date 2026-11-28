@@ -11,6 +11,9 @@
   - **边界**：周期 / 重复 / 集合类表达（每年、每周一三五、每月最后一个工作日、
     每天 8 点等）现有契约表达不了，明确抛出 :class:`UnsupportedExpression`，
     不硬塞、不偷偷降级成某个单次时刻。
+  - **完整表达式**：解析前先从头到尾扫描整句；词表之外的剩余物（如「半小时前」
+    的「前」、「1小时30分钟后」的第二段时长、「明天或后天」的「或后天」）一律
+    拒绝，不做部分匹配后改写时间。
 
 依赖纪律：本模块只能被交互入口（``rtc_once``）import；``plan`` / ``due`` /
 ``tick`` 判定链路与 ``rtc_core`` 不得依赖它（由测试做静态 + 运行时双重断言）。
@@ -63,12 +66,26 @@ _DURATION_RE = re.compile(r"(?P<half>一个半|半)小时|(?P<hours>\d+)\s*小�
 _DAY_DURATION_RE = re.compile(r"(?P<days>\d+)\s*天(?:后|以后)?")
 _DAY_OFFSET_RE = re.compile("|".join(re.escape(w) for w, _ in _DAY_OFFSET_WORDS))
 _WEEKDAY_RE = re.compile(r"(?P<prefix>下|本|这)?周(?P<wd>[一二三四五六日天])")
-_MONTHDAY_RE = re.compile(r"(?P<next>下|下个)?(?:这个)?月(?P<day>\d{1,2})\s*号")
+_MONTHDAY_RE = re.compile(r"(?:(?P<next>下个|下)|(?P<this>这个|本))月(?P<day>\d{1,2})\s*号")
 _CLOCK_RE = re.compile(
     r"(?P<period>凌晨|早上|上午|中午|下午|晚上)?"
     r"(?P<hour>[0-9一两三四五六七八九十]+)\s*点(?:半|(?P<minute>[0-9一两三四五六七八九十]+)\s*分?)?"
 )
 _HHMM_RE = re.compile(r"(?P<hour>\d{1,2}):(?P<minute>\d{2})")
+
+# 「后 / 以后 / 的」只是语法填充词，不承载时间语义；其它剩余物都算未完整解析。
+_FILLER_WORDS = ("以后", "后", "的")
+
+# 完整表达式扫描用的 token 表；顺序即优先级，长 token 在前，避免被短 token 抢先。
+_COMPLETE_TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("day_duration", _DAY_DURATION_RE),
+    ("day_offset", _DAY_OFFSET_RE),
+    ("weekday", _WEEKDAY_RE),
+    ("monthday", _MONTHDAY_RE),
+    ("duration", _DURATION_RE),
+    ("clock", _CLOCK_RE),
+    ("hhmm", _HHMM_RE),
+)
 
 _CN_DIGIT = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 
@@ -184,6 +201,62 @@ def _match_day_duration(text: str) -> int | None:
     return int(m.group("days")) if m else None
 
 
+def _scan_complete_tokens(text: str) -> list[tuple[str, str]]:
+    """从头到尾消费整句；返回识别出的 token，任何剩余物都判失败。"""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(text):
+        for kind, pattern in _COMPLETE_TOKENS:
+            m = pattern.match(text, pos)
+            if m and m.end() > pos:
+                tokens.append((kind, m.group(0)))
+                pos = m.end()
+                break
+        else:
+            filler = next((word for word in _FILLER_WORDS if text.startswith(word, pos)), None)
+            if filler is not None:
+                pos += len(filler)
+                continue
+            if not tokens:
+                raise NluError(f"无法识别的时间短语：{text!r}（不在 L0/L1 支持范围内）")
+            raise UnsupportedExpression(
+                "现有契约不支持：短语没有被完整解析，剩余 "
+                f"「{text[pos:]}」；L0/L1 只接受封闭词表里的完整表达，"
+                "不做部分匹配后改写时间。"
+            )
+    return tokens
+
+
+def _validate_tokens(text: str, tokens: list[tuple[str, str]]) -> None:
+    """只允许「一个日锚点 + 一个时刻」或「一个相对时长」这两种完整组合。"""
+    kinds = [kind for kind, _ in tokens]
+    duration_count = kinds.count("duration")
+    anchor_kinds = ("day_duration", "day_offset", "weekday", "monthday")
+    clock_kinds = ("clock", "hhmm")
+    anchor_count = sum(kinds.count(kind) for kind in anchor_kinds)
+    clock_count = sum(kinds.count(kind) for kind in clock_kinds)
+    if duration_count:
+        if duration_count > 1 or anchor_count or clock_count:
+            raise UnsupportedExpression(
+                "现有契约不支持：相对时长只能单独出现一次（如「半小时后」）；"
+                "复合时长（如「1小时30分钟后」）或与日 / 时刻锚点组合都不解析。"
+            )
+        return
+    if anchor_count > 1:
+        raise UnsupportedExpression(
+            "现有契约不支持：一个短语里出现多个日期锚点（如「明天或后天」）；"
+            "二选一 / 叠加表达无法确定唯一目标日，不猜。"
+        )
+    if clock_count > 1:
+        raise UnsupportedExpression("现有契约不支持：一个短语里出现多个时刻；无法确定唯一目标时刻，不猜。")
+    if not anchor_count and not clock_count:
+        raise NluError(f"无法识别的时间短语：{text!r}（不在 L0/L1 支持范围内）")
+
+
+def _check_complete_expression(text: str) -> None:
+    _validate_tokens(text, _scan_complete_tokens(text))
+
+
 def _match_weekday(text: str, today: date) -> date | None:
     m = _WEEKDAY_RE.search(text)
     if not m:
@@ -279,6 +352,7 @@ def parse_phrase(phrase: str, now: datetime, tz: tzinfo | None = None) -> Parsed
     text = _normalize(phrase)
 
     _check_recurring(text)
+    _check_complete_expression(text)
 
     # 相对时长（半小时后 / N 小时后 / N 分钟后）：先落到 UTC 瞬时再加，
     # 避免 DST 边界上按本地墙钟加完再重算偏移导致瞬时漂移。

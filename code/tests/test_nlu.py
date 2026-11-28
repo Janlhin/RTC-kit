@@ -87,6 +87,10 @@ class FamilyExpressionsCase(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertEqual(_parse(phrase).date_iso, expected)
 
+    def test_day_duration_forms(self):
+        self.assertEqual(_parse("3天后").date_iso, "2026-12-01")
+        self.assertEqual(_parse("5天以后").date_iso, "2026-12-03")
+
     def test_period_shifts(self):
         self.assertEqual(_parse("凌晨1点").hhmm, "01:00")
         self.assertEqual(_parse("早上7点").hhmm, "07:00")
@@ -110,9 +114,13 @@ class FamilyExpressionsCase(unittest.TestCase):
         self.assertEqual(_parse("2小时后").hhmm, "12:15")
         self.assertEqual(_parse("20分钟后").hhmm, "10:35")
         self.assertEqual(_parse("一个半小时后").hhmm, "11:45")
+        self.assertEqual(_parse("半小时以后").hhmm, "10:45")
 
     def test_this_month_day(self):
         self.assertEqual(_parse("这个月20号").date_iso, "2026-11-20")
+        # 「本」前缀同样在词表内，不能只吃掉「月5号」而把「本」留在外面。
+        self.assertEqual(_parse("本月5号").date_iso, "2026-11-05")
+        self.assertEqual(_parse("本月5号").hhmm, "09:00")
 
     def test_chinese_tens_and_am_noon(self):
         # 中文「十」字拆分（十点半 / 十一点）与上午 12 点归 0 点两条分支。
@@ -180,6 +188,36 @@ class DstBoundaryCase(unittest.TestCase):
         self.assertEqual(r.moment.astimezone(UTC).isoformat(), "2026-03-08T13:00:00+00:00")
 
 
+class PartialExpressionCase(unittest.TestCase):
+    """整句必须被词表完整消费：部分匹配 / 二选一 / 复合时长一律拒绝。"""
+
+    def _assert_unsupported(self, phrase: str) -> None:
+        with self.assertRaises(rtc_nlu.UnsupportedExpression) as ctx:
+            _parse(phrase)
+        self.assertTrue(ctx.exception.reason.startswith("现有契约不支持："))
+
+    def test_past_direction_rejected(self):
+        # 「前」不在词表内：不能把 半小时前 当成 半小时后。
+        self._assert_unsupported("半小时前")
+
+    def test_compound_duration_rejected(self):
+        # 复合时长不能只取第一段（1小时30分钟 不能变成 1小时）。
+        self._assert_unsupported("1小时30分钟后")
+
+    def test_alternative_days_rejected(self):
+        # 二选一不能静默选第一个。
+        self._assert_unsupported("明天或后天下午三点")
+
+    def test_multiple_anchors_rejected(self):
+        self._assert_unsupported("明天后天")
+
+    def test_multiple_clocks_rejected(self):
+        self._assert_unsupported("明天下午三点下午四点")
+
+    def test_duration_with_anchor_rejected(self):
+        self._assert_unsupported("明天1小时后")
+
+
 class UnsupportedExpressionCase(unittest.TestCase):
     """契约表达不了的周期 / 集合表达：明确拒绝，不偷偷降级。"""
 
@@ -212,6 +250,11 @@ class RejectedPhraseCase(unittest.TestCase):
         # 11 月没有 31 号。
         with self.assertRaises(rtc_nlu.NluError):
             _parse("这个月31号")
+
+    def test_filler_only_rejected(self):
+        # 只有语法填充词、没有时间 token：仍按无法识别拒绝。
+        with self.assertRaises(rtc_nlu.NluError):
+            _parse("的")
 
     def test_naive_now_rejected(self):
         with self.assertRaises(rtc_nlu.NluError):
@@ -381,6 +424,15 @@ class OnceScriptNluCase(unittest.TestCase):
         proc = self._run("每周一三五锻炼", "健身")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("现有契约不支持", proc.stderr)
+        self.assertEqual([w for w in self._windows() if str(w.get("id", "")).startswith("once-")], [])
+
+    def test_partial_expression_rejected_without_routine_mutation(self):
+        # 部分匹配必须在落盘前拒绝：时刻表字节不变、没有新增一次性窗口。
+        before = (self.ws / "rules" / "routines.json").read_bytes()
+        proc = self._run("1小时30分钟后", "测试")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("现有契约不支持", proc.stderr)
+        self.assertEqual((self.ws / "rules" / "routines.json").read_bytes(), before)
         self.assertEqual([w for w in self._windows() if str(w.get("id", "")).startswith("once-")], [])
 
     def test_unparseable_phrase_rejected(self):
