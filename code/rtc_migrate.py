@@ -204,7 +204,7 @@ def _replace_from_backup(src: Path, dst: Path) -> None:
         raise
 
 
-_BACKUP_COMPONENTS = {
+_BACKUP_COMPONENTS_LEGACY = {
     "events.json": "events.json.bak",
     ROUTINE_REL.as_posix(): "routines.json.snapshot",
     STATE_REL.as_posix(): "alarms.json.snapshot",
@@ -220,7 +220,7 @@ def _validate_backup(backup_dir: Path, manifest: dict[str, Any]) -> None:
     for key, digest in files.items():
         if digest is None:
             continue
-        name = _BACKUP_COMPONENTS.get(str(key))
+        name = _BACKUP_COMPONENTS_LEGACY.get(str(key))
         if name is None:
             problems.append(f"manifest 含未知备份组件 {key!r}")
             continue
@@ -470,6 +470,52 @@ def apply_migration_to_ics(workspace: Path, backup_dir: Path, *, as_of: date | N
     return plan
 
 
+_BACKUP_COMPONENTS_ICS = {
+    "calendar-index.db": "calendar-index.db.bak",
+    "events.json": "events.json.bak",
+    ROUTINE_REL.as_posix(): "routines.json.snapshot",
+    STATE_REL.as_posix(): "alarms.json.snapshot",
+}
+
+
+def _validate_backup_for_rollback(backup_dir: Path, manifest: dict[str, Any]) -> bool:
+    """在任何删除/替换之前校验备份完整性；返回迁移前 calendar 是否存在。
+
+    manifest 记录某组件曾经存在（哈希非 null）但备份里缺失或哈希不符时，
+    说明备份被截断/篡改，必须中止并保留当前文件，不能把「备份缺失」当成
+    「原来就没有」。
+    """
+    dirs = manifest.get("dirs")
+    files = manifest.get("files")
+    if not isinstance(dirs, dict) or not isinstance(files, dict):
+        raise ValueError(f"备份 manifest 结构不完整：{backup_dir / 'manifest.json'}")
+
+    problems: list[str] = []
+    if "calendar" not in dirs:
+        problems.append("manifest 未记录 calendar 是否存在")
+    calendar_existed = bool(dirs.get("calendar"))
+    if calendar_existed and not (backup_dir / "calendar").is_dir():
+        problems.append("manifest 记录 calendar 存在，但备份缺 calendar/ 目录")
+
+    for key, digest in files.items():
+        if digest is None:
+            continue
+        name = _BACKUP_COMPONENTS_ICS.get(str(key))
+        if name is None:
+            problems.append(f"manifest 含未知备份组件 {key!r}")
+            continue
+        src = backup_dir / name
+        if not src.is_file():
+            problems.append(f"manifest 记录 {key} 存在，但备份缺 {name}")
+            continue
+        if _sha256(src) != digest:
+            problems.append(f"备份 {name} 哈希与 manifest 不符")
+
+    if problems:
+        raise FileNotFoundError("备份不完整，已中止回滚；当前文件未改动：" + "；".join(problems))
+    return calendar_existed
+
+
 def rollback_ics(workspace: Path, backup_dir: Path) -> dict[str, Any]:
     """按备份目录恢复 ``calendar/`` 与索引；迁移前没有的，删除本次产物。
 
@@ -479,25 +525,34 @@ def rollback_ics(workspace: Path, backup_dir: Path) -> dict[str, Any]:
     if not manifest_p.exists():
         raise FileNotFoundError(f"备份目录缺少 manifest.json：{backup_dir}")
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    calendar_existed = _validate_backup_for_rollback(backup_dir, manifest)
 
     cal = ics.calendar_dir(workspace)
     cal_bak = backup_dir / "calendar"
-    if cal_bak.exists():
+    if calendar_existed:
+        stage = workspace / ".calendar.rollback-stage"
+        previous = workspace / ".calendar.rollback-old"
+        shutil.rmtree(stage, ignore_errors=True)
+        if previous.exists():
+            raise FileExistsError(f"发现上次回滚残留 {previous}，请先确认并清理后再试")
+        shutil.copytree(cal_bak, stage)
         if cal.exists():
-            shutil.rmtree(cal)
-        shutil.copytree(cal_bak, cal)
-        calendar_existed = True
+            cal.rename(previous)
+        try:
+            stage.rename(cal)
+        except BaseException:
+            if not cal.exists() and previous.exists():
+                previous.rename(cal)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
     elif cal.exists():
         shutil.rmtree(cal)
-        calendar_existed = False
-    else:
-        calendar_existed = False
 
     idx = calindex.index_path(workspace)
     idx_bak = backup_dir / "calendar-index.db.bak"
     if idx_bak.exists():
-        idx.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(idx_bak, idx)
+        _replace_from_backup(idx_bak, idx)
     elif idx.exists():
         idx.unlink()
         for suffix in ("-wal", "-shm"):
@@ -508,8 +563,7 @@ def rollback_ics(workspace: Path, backup_dir: Path) -> dict[str, Any]:
     events_file = events.events_path(workspace)
     ev_bak = backup_dir / "events.json.bak"
     if ev_bak.exists():
-        events_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ev_bak, events_file)
+        _replace_from_backup(ev_bak, events_file)
     elif events_file.exists():
         events_file.unlink()
 

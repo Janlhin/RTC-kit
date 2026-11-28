@@ -37,6 +37,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_core as core  # noqa: E402
 
 
+class IcsError(ValueError):
+    """日历流结构不完整或缺少必填字段；调用方必须保留旧索引并显式报错。"""
+
+
 def ics_escape(text: str) -> str:
     return str(text).replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
@@ -495,7 +499,9 @@ def parse_calendar(text: str) -> dict[str, Any]:
                 raw_current = []
             continue
         if name == "END":
-            if value == "VEVENT" and current is not None:
+            if value == "VEVENT":
+                if current is None:
+                    raise IcsError("日历流出现孤立的 END:VEVENT，缺少对应的 BEGIN:VEVENT")
                 events.append({"props": current, "raw": raw_current})
                 current = None
                 raw_current = []
@@ -510,6 +516,10 @@ def parse_calendar(text: str) -> dict[str, Any]:
             current.setdefault(name, []).append((params, value))
             raw_current.append(line)
 
+    if current is not None:
+        raise IcsError("VEVENT 未闭合：日历流在 END:VEVENT 之前结束，拒绝按空日历处理")
+    if in_cal:
+        raise IcsError("VCALENDAR 未闭合：日历流在 END:VCALENDAR 之前结束")
     return {"headers": headers, "events": events}
 
 
@@ -525,6 +535,8 @@ def event_from_vevent(vevent: dict[str, Any]) -> dict[str, Any]:
     props: dict[str, list[tuple[dict[str, str], str]]] = vevent["props"]
 
     start_raw = _first(props, "DTSTART")
+    if not start_raw:
+        raise IcsError("VEVENT 缺少必填字段 DTSTART")
     end_raw = _first(props, "DTEND")
     start_params = props["DTSTART"][0][0] if "DTSTART" in props else {}
     end_params = props["DTEND"][0][0] if "DTEND" in props else {}

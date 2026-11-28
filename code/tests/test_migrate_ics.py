@@ -260,6 +260,49 @@ class MigrateIcsCase(unittest.TestCase):
         migrate.rollback(self.ws, stamp_dir)
         self.assertFalse(events.events_path(self.ws).exists())
 
+    def test_rollback_aborts_when_backup_calendar_missing(self):
+        # manifest 记录迁移前 calendar 存在，但备份里的 calendar/ 被删：
+        # 必须中止，不能把「备份缺」当成「原来没有」而删掉当前日历。
+        old_ev = {
+            "uid": "dddddddd-2222-4ddd-8ddd-00000000000a@rtc-kit",
+            "kind": "once",
+            "start": "2026-01-05T08:00:00+08:00",
+            "end": "2026-01-05T08:15:00+08:00",
+            "rrule": None,
+            "owner": "self",
+            "deadline": None,
+            "status": "scheduled",
+            "reminderPolicy": {"preRemind": None, "ddlLadder": None, "snooze": None},
+            "aliases": ["old-two"],
+            "summary": "旧日程二",
+            "categories": [],
+            "tzid": None,
+            "dtstamp": "20260105T000000Z",
+        }
+        ics.write_events(self.ws, [old_ev])
+        migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
+        stamp_dir = next(self.backup.glob("*-to-ics"))
+        shutil.rmtree(stamp_dir / "calendar")
+
+        with self.assertRaises(FileNotFoundError) as ctx:
+            migrate.rollback_ics(self.ws, stamp_dir)
+        self.assertIn("calendar", str(ctx.exception))
+        self.assertEqual(len(ics.load_all_events(self.ws)), 3, "中止后当前日历必须原样保留")
+
+    def test_truncated_vevent_is_rejected_not_empty(self):
+        # 截掉 END:VEVENT：解析必须报错，重建索引不得提交空结果。
+        migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
+        cal_file = next(ics.calendar_dir(self.ws).glob("*.ics"))
+        text = cal_file.read_text(encoding="utf-8")
+        cal_file.write_text(text[: text.rindex("END:VEVENT")], encoding="utf-8")
+        idx_before = _sha(calindex.index_path(self.ws))
+
+        with self.assertRaises(ics.IcsError):
+            ics.load_all_events(self.ws)
+        with self.assertRaises(ics.IcsError):
+            calindex.rebuild(self.ws)
+        self.assertEqual(_sha(calindex.index_path(self.ws)), idx_before, "坏源不得替换旧索引")
+
 
 def _golden_routine() -> dict:
     return {
