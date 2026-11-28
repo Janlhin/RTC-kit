@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time as _time
 from collections.abc import Iterator
-from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -1628,22 +1628,34 @@ def _drop_duplicate_event_windows(
     """剔除与旧 routine 窗口同源重复的事件 occurrence。
 
     迁移期旧 ``routines.json`` 窗口与投影事件账本并存，同一事项两边各排一条会被
-    响两次。去重键 =（旧 id / 别名, 日期, 起点时刻）：事件窗口的 ``label``
-    （= 事件 ``aliases[0]``）命中旧窗口 ``id`` / ``label``，且当天起点时刻相同，
-    就认定是同一件事——保留旧窗口，丢弃事件 occurrence。身份对不上的两条窗口
-    即使同时刻也不去重。
+    响两次。去重键 =（旧 id / 别名, 归一化起点时刻）：事件窗口的 ``label``
+    （= 事件 ``aliases[0]``）命中旧窗口 ``id`` / ``label``，且起点是同一**绝对时刻**，
+    就认定是同一件事——保留旧窗口，丢弃事件 occurrence。身份对不上或墙钟相同但
+    时区偏移不同的两条窗口都不去重。
     """
-    old_index: list[tuple[str, str, str]] = []
+
+    def _instant(value: Any) -> datetime | None:
+        try:
+            dt = datetime.fromisoformat(str(value or ""))
+        except ValueError:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    old_index: list[tuple[str, str, datetime | None]] = []
     for w in old_windows:
         start = str(w.get("start") or "")
-        old_index.append((str(w.get("id") or ""), str(w.get("label") or ""), start[:16]))
+        old_index.append((str(w.get("id") or ""), str(w.get("label") or ""), _instant(start)))
 
     kept: list[dict[str, Any]] = []
     for w in event_windows:
         ident = {str(w.get("id") or ""), str(w.get("label") or "")}
-        start = str(w.get("start") or "")
+        event_start = _instant(w.get("start"))
         duplicate = any(
-            (oid in ident or olabel in ident) and ostart == start[:16] for oid, olabel, ostart in old_index
+            (oid in ident or olabel in ident)
+            and ostart is not None
+            and event_start is not None
+            and ostart == event_start
+            for oid, olabel, ostart in old_index
         )
         if not duplicate:
             kept.append(w)
