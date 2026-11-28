@@ -24,6 +24,7 @@ import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 UID_DOMAIN = "rtc-kit"
 DEFAULT_OWNER = "self"
@@ -101,7 +102,28 @@ def compose_local_iso(day: str, hhmm: str, offset: str = DEFAULT_OFFSET) -> str:
     return datetime.combine(d, t, tzinfo=_parse_offset(offset)).isoformat()
 
 
-def _until_date_time(until: str, offset: str) -> str:
+def _load_zone(tzid: str | None) -> ZoneInfo | None:
+    if not tzid:
+        return None
+    try:
+        return ZoneInfo(tzid)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _compose_template_iso(
+    day: str, hhmm: str, offset: str, tzid: str | None = None
+) -> tuple[str, str | None]:
+    """模板投影时刻：配置了可加载 IANA 时区时按其当日偏移计算，否则退回固定偏移。"""
+    zi = _load_zone(tzid)
+    if zi is not None:
+        d = date.fromisoformat(day)
+        t = time.fromisoformat(hhmm)
+        return datetime.combine(d, t, tzinfo=zi).isoformat(), tzid
+    return compose_local_iso(day, hhmm, offset), None
+
+
+def _until_date_time(until: str, offset: str, tzid: str | None = None) -> str:
     """``validUntil``（``YYYY-MM-DD``）→ 当日 23:59:59 带偏移的 RRULE UNTIL 时刻。
 
     P3 展开器只认 date-time；date-only ``UNTIL=YYYYMMDD`` 会被兜成当天 00:00:00，
@@ -112,11 +134,15 @@ def _until_date_time(until: str, offset: str) -> str:
         d = date.fromisoformat(until)
     except ValueError:
         return until.replace("-", "")
-    dt = datetime.combine(d, time(23, 59, 59), tzinfo=_parse_offset(offset))
+    zi = _load_zone(tzid)
+    tz = zi if zi is not None else _parse_offset(offset)
+    dt = datetime.combine(d, time(23, 59, 59), tzinfo=tz)
     return dt.strftime("%Y%m%dT%H%M%S%z")
 
 
-def rrule_for_window(w: dict[str, Any], *, tz_offset: str = DEFAULT_OFFSET) -> str | None:
+def rrule_for_window(
+    w: dict[str, Any], *, tz_offset: str = DEFAULT_OFFSET, tzid: str | None = None
+) -> str | None:
     """旧窗口 → RFC 5545 RRULE 字符串；一次性窗口返回 ``None``。
 
     只覆盖旧模型能表达的 DAILY / WEEKLY + BYDAY；YEARLY / MONTHLY / INTERVAL /
@@ -142,7 +168,7 @@ def rrule_for_window(w: dict[str, Any], *, tz_offset: str = DEFAULT_OFFSET) -> s
 
     until = w.get("validUntil")
     if until:
-        parts.append(f"UNTIL={_until_date_time(str(until), tz_offset)}")
+        parts.append(f"UNTIL={_until_date_time(str(until), tz_offset, tzid)}")
     return ";".join(parts)
 
 
@@ -177,6 +203,7 @@ def map_window(
     *,
     as_of: date,
     tz_offset: str = DEFAULT_OFFSET,
+    tzid: str | None = None,
     ledger_date: str | None = None,
     existing_uid: str | None = None,
     now: datetime | None = None,
@@ -190,15 +217,21 @@ def map_window(
     """
     stamp = (now or datetime.now().astimezone()).isoformat()
     kind = _kind(w, ledger)
+    event_tzid: str | None = None
 
     if ledger and ledger.get("start"):
         start = str(ledger["start"])
         end = str(ledger.get("end") or ledger["start"])
     else:
         day = str(w.get("validFrom") or as_of.isoformat())
-        end_day = str(w.get("validUntil") or day)
-        start = compose_local_iso(day, str(w.get("start") or "09:00"), tz_offset)
-        end = compose_local_iso(end_day, str(w.get("end") or w.get("start") or "09:00"), tz_offset)
+        start_hhmm = str(w.get("start") or "09:00")
+        end_hhmm = str(w.get("end") or start_hhmm)
+        start, event_tzid = _compose_template_iso(day, start_hhmm, tz_offset, tzid)
+        end_day = day
+        # validUntil 是循环寿命，不是每次 occurrence 的结束日；跨夜才顺延一天。
+        if end_hhmm < start_hhmm:
+            end_day = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+        end, _ = _compose_template_iso(end_day, end_hhmm, tz_offset, tzid)
 
     deadline = w.get("dueDate") or (ledger or {}).get("dueDate") or None
 
@@ -207,7 +240,7 @@ def map_window(
         "kind": kind,
         "start": start,
         "end": end,
-        "rrule": None if kind == "once" else rrule_for_window(w, tz_offset=tz_offset),
+        "rrule": None if kind == "once" else rrule_for_window(w, tz_offset=tz_offset, tzid=tzid),
         "owner": DEFAULT_OWNER,
         "deadline": str(deadline) if deadline else None,
         "status": _status(w, ledger),
@@ -215,7 +248,7 @@ def map_window(
         "aliases": _aliases(w, ledger),
         "summary": str(w.get("label") or w.get("id") or "") or None,
         "categories": None,
-        "tzid": None,
+        "tzid": event_tzid,
         "dtstamp": stamp,
         "unknown": None,
         "rev": 0,

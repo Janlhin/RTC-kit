@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sys
 from datetime import date, datetime
@@ -72,6 +73,7 @@ def plan_migration(workspace: Path, *, as_of: date | None = None) -> dict[str, A
     envelope = events.load_events(workspace)
     ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
+    tzid = str((routine or {}).get("timezone") or "") or None
     ledger_date = str(state.get("planDate")) if state and state.get("planDate") else None
 
     planned: list[dict[str, Any]] = []
@@ -94,6 +96,7 @@ def plan_migration(workspace: Path, *, as_of: date | None = None) -> dict[str, A
             ledger_w,
             as_of=ref_day,
             tz_offset=tz_offset,
+            tzid=tzid,
             ledger_date=ledger_date,
             existing_uid=existing_uid,
         )
@@ -151,6 +154,7 @@ def apply_migration(workspace: Path, backup_dir: Path, *, as_of: date | None = N
     envelope = events.load_events(workspace)
     ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
+    tzid = str((routine or {}).get("timezone") or "") or None
     ledger_date = str(state.get("planDate")) if state and state.get("planDate") else None
 
     for w in (routine or {}).get("alarmWindows") or []:
@@ -165,6 +169,7 @@ def apply_migration(workspace: Path, backup_dir: Path, *, as_of: date | None = N
             ledger.get(old_id),
             as_of=date.fromisoformat(plan["as_of"]),
             tz_offset=tz_offset,
+            tzid=tzid,
             ledger_date=ledger_date,
             existing_uid=existing_uid,
         )
@@ -176,6 +181,48 @@ def apply_migration(workspace: Path, backup_dir: Path, *, as_of: date | None = N
     return plan
 
 
+def _replace_from_backup(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".rollback.tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+_BACKUP_COMPONENTS = {
+    "events.json": "events.json.bak",
+    ROUTINE_REL.as_posix(): "routines.json.snapshot",
+    STATE_REL.as_posix(): "alarms.json.snapshot",
+}
+
+
+def _validate_backup(backup_dir: Path, manifest: dict[str, Any]) -> None:
+    """删除/替换任何目标之前先校验：manifest 说存在但备份缺失或哈希不符 → 中止。"""
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise ValueError(f"备份 manifest 结构不完整：{backup_dir / 'manifest.json'}")
+    problems: list[str] = []
+    for key, digest in files.items():
+        if digest is None:
+            continue
+        name = _BACKUP_COMPONENTS.get(str(key))
+        if name is None:
+            problems.append(f"manifest 含未知备份组件 {key!r}")
+            continue
+        src = backup_dir / name
+        if not src.is_file():
+            problems.append(f"manifest 记录 {key} 存在，但备份缺 {name}")
+            continue
+        if _sha256(src) != digest:
+            problems.append(f"备份 {name} 哈希与 manifest 不符")
+    if problems:
+        raise FileNotFoundError("备份不完整，已中止回滚；当前文件未改动：" + "；".join(problems))
+
+
 def rollback(workspace: Path, backup_dir: Path) -> dict[str, Any]:
     """按备份目录恢复影子账本；迁移前没有影子账本的，删除本次产物。
 
@@ -185,12 +232,12 @@ def rollback(workspace: Path, backup_dir: Path) -> dict[str, Any]:
     if not manifest_p.exists():
         raise FileNotFoundError(f"备份目录缺少 manifest.json：{backup_dir}")
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    _validate_backup(backup_dir, manifest)
 
     events_file = events.events_path(workspace)
     bak = backup_dir / "events.json.bak"
     if bak.exists():
-        events_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(bak, events_file)
+        _replace_from_backup(bak, events_file)
         restored = True
     elif events_file.exists():
         events_file.unlink()

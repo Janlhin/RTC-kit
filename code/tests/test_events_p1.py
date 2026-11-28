@@ -282,6 +282,46 @@ class TestWindowProjection(unittest.TestCase):
         iso = events.compose_local_iso("2026-11-30", "09:00", "not-an-offset")
         self.assertTrue(iso.endswith("+08:00"))
 
+    def test_template_keeps_configured_iana_timezone(self):
+        w = {
+            "id": "standup",
+            "start": "09:00",
+            "end": "09:10",
+            "dateTypes": ["workday"],
+            "validFrom": "2026-07-01",
+            "validUntil": "2026-07-31",
+        }
+        ev = events.map_window(w, as_of=self.as_of, tz_offset="+08:00", tzid="America/Los_Angeles")
+        self.assertEqual(ev["tzid"], "America/Los_Angeles")
+        self.assertEqual(ev["start"], "2026-07-01T09:00:00-07:00", "7 月洛杉矶必须是 -07:00，不是 +08:00")
+        self.assertIn("UNTIL=20260731T235959-0700", ev["rrule"])
+
+    def test_valid_until_is_recurrence_lifetime_not_duration(self):
+        w = {
+            "id": "daily",
+            "start": "09:00",
+            "end": "09:10",
+            "dateTypes": ["workday", "weekend"],
+            "validFrom": "2026-07-01",
+            "validUntil": "2026-07-31",
+        }
+        ev = events.map_window(w, as_of=self.as_of)
+        self.assertEqual(ev["start"], "2026-07-01T09:00:00+08:00")
+        self.assertEqual(ev["end"], "2026-07-01T09:10:00+08:00", "DTEND 不应被拉长到 validUntil 那天")
+        self.assertIn("UNTIL=20260731T235959+0800", ev["rrule"])
+
+    def test_overnight_template_ends_next_day(self):
+        w = {
+            "id": "night",
+            "start": "22:00",
+            "end": "02:00",
+            "dateTypes": ["workday", "weekend"],
+            "validFrom": "2026-07-01",
+        }
+        ev = events.map_window(w, as_of=self.as_of)
+        self.assertEqual(ev["start"], "2026-07-01T22:00:00+08:00")
+        self.assertEqual(ev["end"], "2026-07-02T02:00:00+08:00")
+
     def test_workday_recurring_rrule(self):
         w = {"id": "wake", "start": "07:00", "end": "07:25", "dateTypes": ["workday"]}
         ev = events.map_window(w, as_of=self.as_of)
@@ -502,6 +542,24 @@ class TestMigrationSkeleton(_WorkspaceCase):
         rc, _, err = self.migrate_cli("--rollback", str(backup))
         self.assertEqual(rc, 0, err)
         self.assertEqual(shadow.read_text(encoding="utf-8"), marker)
+
+    def test_rollback_aborts_when_events_backup_missing(self):
+        self.write_routine(_fixture_routine())
+        shadow = self.ws / "state" / "events.json"
+        shadow.parent.mkdir(parents=True, exist_ok=True)
+        marker = '{"version": 1, "events": [], "aliases": {}}\n'
+        shadow.write_text(marker, encoding="utf-8")
+
+        bd = self._backup_dir()
+        self.migrate_cli("--backup-dir", str(bd), "--apply", "--as-of", FIXTURE_DAY)
+        backup = sorted(bd.iterdir())[0]
+        (backup / "events.json.bak").unlink()
+        before = hashlib.sha256(shadow.read_bytes()).hexdigest()
+
+        with self.assertRaises(FileNotFoundError) as ctx:
+            migrate.rollback(self.ws, backup)
+        self.assertIn("events.json.bak", str(ctx.exception))
+        self.assertEqual(hashlib.sha256(shadow.read_bytes()).hexdigest(), before, "中止后当前账本不得被删改")
 
     def test_old_files_untouched_after_apply(self):
         self.write_routine(_fixture_routine())
