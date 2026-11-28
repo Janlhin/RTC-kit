@@ -390,6 +390,11 @@ class RecurringRejectedShapeCase(unittest.TestCase):
         self._assert_unsupported("隔周锻炼")
         self._assert_unsupported("每两周")
 
+    def test_alternatives_and_end_conditions_rejected(self):
+        # 前半段能匹配也不能只生成“每周三”再丢掉后半句。
+        self._assert_unsupported("每周三或者周五下午三点")
+        self._assert_unsupported("每周三下午三点直到年底")
+
 
 class RecurringDisabledByDefaultCase(unittest.TestCase):
     """入口一次性契约：不开 recurring 开关时，周期短语仍按既有契约拒绝（行为不变）。"""

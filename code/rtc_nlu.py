@@ -72,6 +72,10 @@ _RE_MONTHLY = re.compile(r"每月(?P<day>\d{1,2})\s*(号|日)")
 _RE_YEARLY = re.compile(r"每年(?P<mon>\d{1,2})\s*月(?P<day>\d{1,2})\s*(?:日|号)")
 _RE_EVERY_N = re.compile(r"每(?P<n>\d+)\s*(?P<unit>个月|天|周|月)")
 
+# 周期短语里出现“或者 / 直到年底”这类附加条件时，封闭词表无法完整表达，
+# 必须整句拒绝，不能只认前半段再悄悄换成另一条规则。
+_RE_RECURRING_RESIDUE = re.compile(r"或者|或是|、|直到|截止|为止|之前|年底|月底|季末")
+
 # 纯相对天数偏移词 → 天数；按词长从长到短排，避免「后天」抢先吃掉「大后天」。
 _DAY_OFFSET_WORDS: list[tuple[str, int]] = [
     ("大后天", 3),
@@ -544,6 +548,8 @@ def parse_phrase(
     recurring_parsed: ParsedTime | None = None
     if recurring:
         if _RE_RECURRING_REJECTED.search(text):
+            raise UnsupportedExpression(_UNSUPPORTED_REASON_SHAPE)
+        if _RE_RECURRING_RESIDUE.search(text):
             raise UnsupportedExpression(_UNSUPPORTED_REASON_SHAPE)
         recurring_parsed = _match_recurring(text, local_now, zone, phrase)
     else:
