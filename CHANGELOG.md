@@ -9,3 +9,7 @@
 ### Added
 
 - 2026-11-26：引入本仓治理骨架（安全政策、变更记录、文档索引、PR 模板与 Dependabot 配置）；既有 `tests` 工作流与校验脚本保持不变。
+
+### Fixed
+
+- 2026-11-29：`create` 新建事件并入 `calendar/<YYYY>.ics` 源真相并刷新索引；`once` 事件由 occurrence 适配层投影进当天 plan，修复「落账了但永不调度」。
