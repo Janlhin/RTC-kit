@@ -11,7 +11,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Workspace,
-    [double]$MaxAgeHours = 24
+    [double]$MaxAgeHours = 24,
+    [double]$MaxFutureMinutes = 15
 )
 
 Set-StrictMode -Version Latest
@@ -31,8 +32,12 @@ function Write-Diagnostic {
     [Console]::Error.WriteLine($Message)
 }
 
-if ($MaxAgeHours -lt 0) {
-    Write-Diagnostic "参数错误：-MaxAgeHours 不能为负数（收到 $MaxAgeHours）。"
+if (-not [double]::IsFinite($MaxAgeHours) -or $MaxAgeHours -lt 0) {
+    Write-Diagnostic "参数错误：-MaxAgeHours 必须是有限非负数（收到 $MaxAgeHours）。NaN / Infinity / 负数不会被视为有效阈值。"
+    exit 1
+}
+if (-not [double]::IsFinite($MaxFutureMinutes) -or $MaxFutureMinutes -lt 0) {
+    Write-Diagnostic "参数错误：-MaxFutureMinutes 必须是有限非负数（收到 $MaxFutureMinutes）。"
     exit 1
 }
 
@@ -73,6 +78,13 @@ try {
 }
 catch {
     Write-Diagnostic "心跳异常：lastOkAt（$iso）不是合法时间戳；文件已损坏。建议：保留原件，按排查文档第 3 节处置。"
+    exit 1
+}
+
+$futureMinutes = ($lastOk - [DateTimeOffset]::UtcNow).TotalMinutes
+if ($futureMinutes -gt $MaxFutureMinutes) {
+    $lastOkText = $lastOk.LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss zzz')
+    Write-Diagnostic ("心跳异常：最后一次成功判定 {0} 在未来 {1:N1} 分钟（容差 {2} 分钟）。先核对宿主机与工作区时钟，不要把它当成健康心跳。" -f $lastOkText, $futureMinutes, $MaxFutureMinutes)
     exit 1
 }
 

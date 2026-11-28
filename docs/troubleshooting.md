@@ -507,16 +507,21 @@ copy state\backups\tasks.20261117-153829.md tasks.md
 
 ```powershell
 pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace <WORKSPACE_DIR>
-# 自定义阈值（默认 24 小时）
+# 自定义过期阈值（默认 24 小时）
 pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace <WORKSPACE_DIR> -MaxAgeHours 12
+# 自定义未来时钟容差（默认 15 分钟）
+pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace <WORKSPACE_DIR> -MaxFutureMinutes 5
 ```
+
+`-MaxAgeHours` 必须是有限非负数；传 `NaN` / `Infinity` / 负数会被直接拒绝并退 1，不会被当成“永远健康”。
+`lastOkAt` 比当前时间还未来时，脚本不会把它算成“年龄为负所以健康”：超出来 `-MaxFutureMinutes` 容差就报异常，先核对宿主机时钟。
 
 **退出码**（只有两个，载体按退出码决定是否告警）：
 
 | 退出码 | 含义 |
 |---|---|
-| `0` | 健康：`lastOkAt` 在阈值之内，stdout 一行状态与距今时长 |
-| `1` | 异常：心跳文件缺失 / 不是合法 JSON / 没有成功记录 / 时间戳不可解析 / 超过阈值；stderr 一行诊断，含最后成功时间、距今多久与建议动作 |
+| `0` | 健康：`lastOkAt` 在阈值之内且不在明显未来，stdout 一行状态与距今时长 |
+| `1` | 异常：心跳文件缺失 / 不是合法 JSON / 没有成功记录 / 时间戳不可解析 / 超过阈值 / 未来时间超容差 / 阈值参数非有限；stderr 一行诊断，含最后成功时间、距今多久与建议动作 |
 
 **为什么不在 RTC 内部起 cron**：看门狗必须与被看守对象错开宿主、错开调度器、错开投递渠道（三条至少错开两条），否则网关一停，看门狗跟着一起停，等于没看。脚本只负责给口径，载体由使用者自己部署：
 
