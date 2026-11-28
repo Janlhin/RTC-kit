@@ -5455,6 +5455,24 @@ class TestDdlLadder(RtcCase):
             return []
         return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
 
+    def test_non_overlapping_36h_ladder_does_not_consume_regular_slot(self):
+        # 截止 12-02 20:00 的 36h 点 = 12-01 08:00，与当天 20:00 常规槽不重叠。
+        r = json.loads((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"))
+        r["alarmWindows"][0]["ddlLadder"] = ["36h"]
+        (self.ws / "rules" / "routines.json").write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+
+        self.cli("plan", now="2026-12-01T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-12-01T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("截止前 36h", out)
+        self.assertEqual(self.window("draft")["fireCount"], 0, "非重叠阶梯不能提前吃掉常规槽")
+
+        rc, out, err = self.cli("due", now="2026-12-01T20:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotEqual(out, "", "20:00 常规槽必须照常响")
+        self.assertEqual(self.window("draft")["fireCount"], 1)
+        self.assertEqual([a["action"] for a in self.audit()].count("due-fire"), 1)
+
     def test_ladder_two_points_once_each_cross_day(self):
         # 截止日 2026-12-02 20:00；24h 点 = 12-01 20:00，12h 点 = 12-02 08:00。
         self.cli("plan", now="2026-12-01T06:00:00+08:00")

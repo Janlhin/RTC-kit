@@ -2328,11 +2328,13 @@ def _due_eval(
             pre_hit.setdefault("ladderFired", {})[pre_cand["label"]] = now.isoformat()
             audit_action = "due-ladder"
             hist_kind = "ladder"
-            # 阶梯点常落在当天普通到点槽位上（如 24h 前 = 前一天同一时刻）：
-            # 截止日之前的阶梯投递顶替当天普通到点，避免下一 tick 再响一遍；
-            # 截止日当天的阶梯（如 12h 早晨提醒）不压晚上的到点。
+            # 只有阶梯点与当天普通 [start, end] 槽真正重叠时才顶替它；
+            # 36h 这类落在 08:00、普通槽在 20:00 的阶梯不能吞掉常规提醒。
             if str(pre_hit.get("dueDate")) and now.date().isoformat() < str(pre_hit["dueDate"]):
-                pre_hit["fireCount"] = int(pre_hit.get("expectFires", 1))
+                start_dt = datetime.fromisoformat(str(pre_hit["start"]))
+                end_dt = datetime.fromisoformat(str(pre_hit["end"]))
+                if start_dt <= pre_cand["moment"] <= end_dt:
+                    pre_hit["fireCount"] = int(pre_hit.get("expectFires", 1))
         state["rev"] = rev + 1
         try:
             atomic_write(STATE, state, expected_rev=rev)
