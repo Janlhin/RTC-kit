@@ -5471,6 +5471,66 @@ class TestIntentGuard(RtcCase):
         )
         self.assertEqual([i["window"] for i in rtc.load_cancel_intents("2026-11-13")], ["tea"])
 
+    def test_load_intents_rejects_non_string_window(self):
+        (self.ws / "state" / "intents.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-11-13",
+                    "intents": [
+                        {"window": ["tea"], "date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                        {"window": {"id": "tea"}, "date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                        {"window": "tea", "date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual([i["window"] for i in rtc.load_cancel_intents("2026-11-13")], ["tea"])
+        self.assertEqual(
+            [i["window"] for i in rtc.pending_cancel_intents({"windows": []}, "2026-11-13")],
+            ["tea"],
+            "坏 window 类型被丢弃，合法条目仍参与核对",
+        )
+
+    def test_concurrent_register_does_not_lose_intents(self):
+        """两个进程同时读到空文件再追加，不能后写的覆盖先写的。"""
+        import time
+
+        go = self.ws / "go"
+        child = f"""
+import sys, time
+sys.path.insert(0, r'{REPO / "code"}')
+import rtc
+from pathlib import Path
+rtc.set_workspace(Path(r'{self.ws}'))
+orig = rtc._read_intents_raw
+def slow_read():
+    while not Path(r'{go}').exists():
+        time.sleep(0.005)
+    data = orig()
+    time.sleep(0.10)
+    return data
+rtc._read_intents_raw = slow_read
+rtc.register_cancel_intent(
+    WINDOW,
+    '2026-11-13',
+    __import__('datetime').datetime.fromisoformat('2026-11-13T08:00:00+08:00'),
+)
+"""
+        procs = []
+        for i in range(6):
+            code = child.replace("WINDOW", repr(f"w{i}"))
+            procs.append(subprocess.Popen([sys.executable, "-c", code], cwd=str(REPO)))
+        time.sleep(0.35)
+        go.write_text("", encoding="utf-8")
+        for p in procs:
+            self.assertEqual(p.wait(timeout=20), 0, "子进程登记意图失败")
+        self.assertEqual(
+            sorted(i["window"] for i in self.intents()["intents"]),
+            [f"w{i}" for i in range(6)],
+            "并发登记不应丢条目",
+        )
+
     def test_pending_intent_window_missing_from_ledger(self):
         self._register("ghost", "2026-11-13", "2026-11-13T08:00:00+08:00")
         stuck = rtc.pending_cancel_intents({"windows": []}, "2026-11-13")

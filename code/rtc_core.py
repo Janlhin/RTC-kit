@@ -748,10 +748,23 @@ def load_cancel_intents(today: str) -> list[dict[str, Any]]:
             continue
         if str(item.get("kind", "cancel")) != "cancel":
             continue
-        if not item.get("window"):
+        window = item.get("window")
+        if not isinstance(window, str) or not window.strip():
             continue
-        out.append(item)
+        out.append(dict(item, window=window.strip()))
     return out
+
+
+@contextlib.contextmanager
+def _intents_serial_lock() -> Iterator[None]:
+    """意图文件读-改-写专用串行锁。
+
+    `atomic_write` 只锁「写」这一小段；如果读发生在锁外，两个 cancel 会同时读到
+    旧文件、各自追加一条、后写的覆盖先写的。这里用独立 sidecar 把整个
+    「读 → 合并 → 写」包起来，避免拿 `intents.json.lock` 再嵌套造成自锁。
+    """
+    with _exclusive_file_lock(WORKSPACE / "state" / "intents.serial"):
+        yield
 
 
 def register_cancel_intent(window: str, day_iso: str, now: datetime) -> None:
@@ -761,30 +774,34 @@ def register_cancel_intent(window: str, day_iso: str, now: datetime) -> None:
     跨日旧条目留在文件里只作痕迹，读取侧按当天 TTL 过滤，不参与核对。
     写失败只报 stderr，不阻断 cancel 本身（与心跳同一口径）。
     """
-    entries = [dict(item) for item in _read_intents_raw()["intents"]]
-    if not any(str(i.get("window")) == window and str(i.get("date")) == day_iso for i in entries):
-        entries.append({"window": window, "date": day_iso, "kind": "cancel", "requestedAt": now.isoformat()})
     try:
-        atomic_write(intents_path(), {"date": day_iso, "intents": entries}, expected_rev=None)
-    except OSError as e:
+        with _intents_serial_lock():
+            entries = [dict(item) for item in _read_intents_raw()["intents"]]
+            if not any(str(i.get("window")) == window and str(i.get("date")) == day_iso for i in entries):
+                entries.append(
+                    {"window": window, "date": day_iso, "kind": "cancel", "requestedAt": now.isoformat()}
+                )
+            atomic_write(intents_path(), {"date": day_iso, "intents": entries}, expected_rev=None)
+    except (OSError, Conflict) as e:
         print(f"intent: 取消意图登记失败 {e}", file=sys.stderr)
 
 
 def clear_cancel_intent(window: str, day_iso: str) -> None:
     """账本真正落地取消后删掉对应意图；文件缺失 / 损坏都按无事处理。"""
-    raw = _read_intents_raw()
-    if not raw["intents"]:
-        return
-    entries = [
-        dict(item)
-        for item in raw["intents"]
-        if not (str(item.get("window")) == window and str(item.get("date")) == day_iso)
-    ]
-    if len(entries) == len(raw["intents"]):
-        return
     try:
-        atomic_write(intents_path(), {"date": day_iso, "intents": entries}, expected_rev=None)
-    except OSError as e:
+        with _intents_serial_lock():
+            raw = _read_intents_raw()
+            if not raw["intents"]:
+                return
+            entries = [
+                dict(item)
+                for item in raw["intents"]
+                if not (str(item.get("window")) == window and str(item.get("date")) == day_iso)
+            ]
+            if len(entries) == len(raw["intents"]):
+                return
+            atomic_write(intents_path(), {"date": day_iso, "intents": entries}, expected_rev=None)
+    except (OSError, Conflict) as e:
         print(f"intent: 意图清理失败 {e}", file=sys.stderr)
 
 
