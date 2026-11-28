@@ -3638,6 +3638,29 @@ class TestQueryFilters(RtcCase):
         self.assertEqual(json.loads(out), [])
         self.assertNotIn("错误", err)
 
+    def test_stats_like_wildcards_are_literal(self):
+        for q in ("%", "_"):
+            rc, out, err = self.cli("stats", "--q", q, "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), [], f"查询 {q!r} 不应被当成通配符")
+
+    def test_history_filter_does_not_resurrect_snapshot_only_result(self):
+        path = self.ws / "state" / "schedule" / "2026-11-17.json"
+        snap = json.loads(path.read_text(encoding="utf-8"))
+        snap["windows"].append({"id": "ghost", "label": "幽灵"})
+        snap["results"]["ghost"] = {
+            "state": "acked",
+            "fires": 1,
+            "ackedAt": "2026-11-17T07:10:00+08:00",
+            "missedReason": None,
+            "label": "幽灵",
+        }
+        path.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "幽灵", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"date": "2026-11-17", "results": {}})
+
     def test_stats_kind_invalid(self):
         rc, _, err = self.cli("stats", "--kind", "nope")
         self.assertEqual(rc, 4)

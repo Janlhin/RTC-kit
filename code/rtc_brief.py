@@ -308,29 +308,35 @@ def cmd_history(args: argparse.Namespace) -> int:
         if not files and not db_days:
             print(f"history: 没有 {args.month} 的快照", file=sys.stderr)
             return 4
+        db_set = set(db_days)
+        file_days = {}
+        for f in files:
+            s = json.loads(f.read_text(encoding="utf-8"))
+            file_days[s["date"]] = s
+        day_list = sorted(db_set | set(file_days))
         if args.json:
             out = []
-            for day_iso in db_days:
+            for day_iso in day_list:
                 res = history.results_for_day(day_iso, q, k)
+                if not res and day_iso not in db_set:
+                    res = (
+                        _filter_snapshot_results(file_days[day_iso], q, k)
+                        if active
+                        else (file_days[day_iso].get("results") or {})
+                    )
                 if res:
                     out.append({"date": day_iso, "results": res})
-            if not out:
-                for f in files:
-                    s = json.loads(f.read_text(encoding="utf-8"))
-                    res = _filter_snapshot_results(s, q, k) if active else (s.get("results") or {})
-                    if res:
-                        out.append({"date": s["date"], "results": res})
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
         any_row = False
-        for day_iso in db_days or [json.loads(f.read_text(encoding="utf-8"))["date"] for f in files]:
+        for day_iso in day_list:
             res = history.results_for_day(day_iso, q, k)
-            if not res:
-                path = core.SCHEDULE_DIR / f"{day_iso}.json"
-                if not path.exists():
-                    continue
-                snap = json.loads(path.read_text(encoding="utf-8"))
-                res = _filter_snapshot_results(snap, q, k) if active else (snap.get("results") or {})
+            if not res and day_iso not in db_set:
+                res = (
+                    _filter_snapshot_results(file_days[day_iso], q, k)
+                    if active
+                    else (file_days[day_iso].get("results") or {})
+                )
             if not res:
                 continue
             any_row = True
@@ -349,7 +355,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         return 4
     res = history.results_for_day(args.date, q, k)
     path = core.SCHEDULE_DIR / f"{args.date}.json"
-    if not res and path.exists():
+    if not res and (not active or not history.has_day(args.date)) and path.exists():
         snap = json.loads(path.read_text(encoding="utf-8"))
         res = _filter_snapshot_results(snap, q, k) if active else (snap.get("results") or {})
     if not res:

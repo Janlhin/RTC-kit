@@ -28,6 +28,11 @@ import rtc_core as core
 WINDOW_TYPES: tuple[str, ...] = ("fixed", "oneoff", "appointment")
 
 
+def escape_like(value: str) -> str:
+    """把用户输入转成 SQLite LIKE 的字面量：% 与 _ 不再当通配符。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def history_db() -> Path:
     return core.WORKSPACE / "state" / "history.db"
 
@@ -328,8 +333,8 @@ def days_in_month(month: str) -> list[str]:
     con = _connect()
     try:
         cur = con.execute(
-            "SELECT DISTINCT date FROM daily WHERE date LIKE ? ORDER BY date",
-            (f"{month}-%",),
+            "SELECT DISTINCT date FROM daily WHERE substr(date, 1, 7) = ? ORDER BY date",
+            (month,),
         )
         return [r[0] for r in cur.fetchall()]
     finally:
@@ -359,8 +364,8 @@ def stats(
         clauses.append("type = ?")
         params.append(kind)
     if query:
-        clauses.append("LOWER(window_id || ' ' || label || COALESCE(missed, '')) LIKE ?")
-        params.append(f"%{query.lower()}%")
+        clauses.append("LOWER(window_id || ' ' || label || COALESCE(missed, '')) LIKE ? ESCAPE '\\'")
+        params.append(f"%{escape_like(query.lower())}%")
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = f"""SELECT {key} AS grp,
                      COUNT(*) AS days,
