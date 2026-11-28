@@ -127,7 +127,7 @@ def record(
             "reason": reason,
         }
         _append_line(payload)
-    except (OSError, ValueError, TypeError) as e:
+    except (OSError, ValueError, TypeError, core.Conflict) as e:
         print(f"audit: 写入失败（{type(e).__name__}: {e}），本轮审计可能少一条", file=sys.stderr)
 
 

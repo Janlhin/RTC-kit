@@ -106,6 +106,20 @@ class AuditWriterCase(unittest.TestCase):
         audit.record("plan", "-", actor=audit.ACTOR_PROGRAM, source="plan", new={"rev": 1})
         self.assertFalse(audit.audit_path().exists())
 
+    def test_lock_conflict_does_not_block_main_operation(self):
+        """审计锁冲突也必须止步于审计边界，不能把主操作带崩。"""
+        real_lock = core._exclusive_file_lock
+
+        def conflicting_lock(_path):
+            raise core.Conflict("审计锁被并发占用")
+
+        core._exclusive_file_lock = conflicting_lock
+        try:
+            audit.record("due", "wake", actor=audit.ACTOR_PROGRAM, source="due", new={"rev": 1})
+        finally:
+            core._exclusive_file_lock = real_lock
+        self.assertEqual(self.read_lines(), [])
+
     def test_concurrent_multiprocess_append_no_torn_lines(self):
         env = dict(os.environ, RTC_WORKSPACE=str(self.ws), PYTHONIOENCODING="utf-8")
         procs = []
@@ -279,6 +293,40 @@ class AuditReplayCase(unittest.TestCase):
         self.assertEqual(missed[0]["actor"], "program")
         self.assertEqual(missed[0]["old"]["window"]["state"], "pending")
         self.assertEqual(missed[0]["new"]["window"]["state"], "missed")
+
+    def test_mixed_expire_and_fire_records_both_and_replays(self):
+        """同一 tick 里一个窗口过期、另一个开火：两条留痕都要有，回放要逐字段一致。"""
+        mixed = _base_routine()
+        mixed["alarmWindows"].insert(
+            0,
+            {
+                "id": "early",
+                "label": "早窗",
+                "start": "06:00",
+                "end": "06:10",
+                "intervalMin": 10,
+                "expectFires": 2,
+                "ackHints": ["早"],
+            },
+        )
+        (self.ws / "rules" / "routines.json").write_text(
+            json.dumps(mixed, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        self.cli("plan", now=f"{FIXED_DATE}T06:00:00+08:00")
+        rc, _, err = self.cli("due", now=f"{FIXED_DATE}T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+
+        events = audit.read_events()
+        actions = [e["action"] for e in events]
+        self.assertIn("due-missed", actions, "过期窗口的已提交变更必须留痕")
+        self.assertIn("due-fire", actions, "命中窗口的投递必须留痕")
+        missed = [e for e in events if e["action"] == "due-missed"]
+        self.assertEqual(len(missed), 1)
+        self.assertEqual(missed[0]["target"], "early")
+
+        actual = self.read_state()
+        rebuilt = audit.replay_state(events, at=f"{FIXED_DATE}T07:00:00+08:00")
+        self.assertEqual(rebuilt, actual, "混合 tick 后回放必须与真实账本逐字段相等（含 rev）")
 
     def test_replay_routine_rebuilds_window_definition(self):
         rc, out, err = self.cli(

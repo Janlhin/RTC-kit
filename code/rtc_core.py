@@ -2277,6 +2277,19 @@ def _due_eval(
         print(f"due: 写入冲突（{e}），本次静默，下一 tick 重试", file=sys.stderr)
         raise _DueConflict() from e
     _record_history(state, routine, ts=now)
+    # 同一个 tick 里“过期转 missed”和“命中开火”都已提交：两边都要留痕，
+    # 否则按审计回放会把 missed 的窗口退回 pending（PR #110 复审 P2）。
+    for wid, prior in missed_changes:
+        after = next((x for x in state["windows"] if x["id"] == wid), None)
+        audit.record(
+            "due-missed",
+            wid,
+            actor=audit.ACTOR_PROGRAM,
+            source="due",
+            old={"window": prior},
+            new=_audit_state_change(state, after),
+            ts=now,
+        )
     audit.record(
         "due-fire",
         hit["id"],
