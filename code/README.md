@@ -14,6 +14,8 @@
 | `rtc_migrate.py` | L2 P1 迁移骨架：dry-run / 写前备份 / 幂等 / 回滚；离线工具，不进 tick 热路径 | 仅标准库 |
 | `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；事件写命令层，不进 tick 热路径 | 仅标准库 |
 | `rtc_brief.py` | 行程简报（写回 `AGENTS.md`）与 `schedule` / `history` / `events` / `stats` / `status` 的展示 | 仅标准库 |
+| `rtc_rrule.py` | RFC 5545 RRULE 解析与 occurrence 展开引擎（纯确定性，不读写账本） | 仅标准库 |
+| `rtc_occurrence.py` | 事件账本 recurring 事件的当天实例化适配层：展开 occurrence、去重 `(uid, start)`，喂给既有 plan/due/ack 机器 | 仅标准库 |
 | `metrics.mjs` | 统计旁路（旧版，保留兼容） | Node，需要 `node:sqlite` |
 
 为什么 `rtc.py` 只有几十行：`import rtc` 拿到的是 `rtc_core` 这个模块对象（`sys.modules` 别名），所以 `rtc_due.py` / `rtc_plan.py` 调 `rtc.main()`、以及测试里替换 `rtc.atomic_write` 这类动作全部照旧有效。**不要**把它改回 `from rtc_core import *`——那样会变成两个命名空间，替换失效。
@@ -212,6 +214,23 @@ python rtc.py history 2026-11-13            # 那天的执行结果
 python rtc.py history  --month 2026-11      # 那个月的汇总
 python rtc.py history  2026-11-13 --json    # 机器可读
 ```
+
+### 按条件筛选（FR-2.3）
+
+`history` / `schedule` / `stats` 都支持两个可选过滤参数；不带时输出与原先逐字节一致：
+
+- `--q <关键词>`：在窗口 id、label 与事件正文里做大小写不敏感的子串匹配；中文按原字符匹配、不分词。
+- `--kind <类型>`：按窗口类型精确过滤，取值 `fixed`（周期）/ `oneoff`（一次性）/ `appointment`（预约倒计时），与契约里的类型枚举一致，不新造类型名。
+- 两个参数同时给时是 **AND**：必须同时命中才保留。过滤后没有命中属于正常结果，退出码仍是 `0`，输出空数组 / 空表，不算错误。
+
+```bash
+python rtc.py history 2026-11-17 --q 起床
+python rtc.py history 2026-11-17 --kind fixed
+python rtc.py schedule 2026-11-17 --q 起床 --kind fixed
+python rtc.py stats --q 起床 --kind oneoff
+```
+
+`--json` 的顶层键与条目形状不变，只是命中的条目变少；非法 `--kind` 给出清晰提示并退出 `4`，不会崩溃。
 
 输出：
 

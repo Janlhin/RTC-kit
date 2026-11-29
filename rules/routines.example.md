@@ -191,6 +191,25 @@ dueDate+2 ──→ 之后            永不生成（不是「还没到」，是
 - 取消（`cancel`）= 整段停，含复盘日：代码会给窗口打 `canceled`，次日不再复盘
 - 三种类型的身份写在状态的 `type` 字段里：`fixed`（周期重复，可带 `dueDate` 变倒计时）、`oneoff`（只活在指定日期）、`appointment`（一次性 + 倒计时显示，只响一次）；`cancelled` 不是类型，是覆盖在任意类型上的状态
 
+### 提前提醒与截止阶梯（可选）
+
+两个可选策略字段，**省略时行为与旧版完全一致**。时长只接受 `Nm`（分钟）/ `Nh`（小时），不接受天。
+
+```
+{
+  "id": "wake",
+  "label": "起床",
+  "start": "07:00", "end": "07:25", "intervalMin": 5, "expectFires": 6,
+  "ackHints": ["起了"],
+  "preRemind": "30m"
+}
+```
+
+- `preRemind`：在当天 `start` 之前多久先响一次（如 `"30m"`、`"1h"`）。响完不占当天普通到点次数，到点照常响。
+- `ddlLadder`：截止阶梯，只对带 `dueDate` 的倒计时窗口生效，如 `["24h", "12h"]`。锚点是截止日当天窗口 `start`；每个阶梯点各响一次，阶梯不含到点本身，截止日晚的普通到点照常。
+- 同一窗口同一天，每个提前点 / 阶梯标签只响一次；跨日不补响。已确认（`ack`）的窗口当天不再补提前类提醒。
+- 输出后缀与审计 / history 类型都能区分提前提醒、阶梯提醒与普通到点；完整口径见 `docs/behavior-contract.md` §5d。
+
 ### 摘要窗口（跟进 / 总结）
 
 窗口加 `format` 就是摘要窗口：**到点那一刻由代码用本地数据现算文案**，不用模型在线，
@@ -337,6 +356,7 @@ python rtc.py postpone --window travel --deadline --to 2026-06-01  # 移动截�
 ```bash
 python rtc.py cancel   --window travel              # 取消今天这个安排
 python rtc.py cancel   --window travel --date 2027-03-01   # 取消未来某天那次
+python rtc.py cancel   --window travel --undo       # 反悔：撤销今天那次取消（当天有效）
 python rtc.py complete --window pack --text "打完了"  # 完成 + 停用
 python rtc.py disable  --window tea                  # 永不提醒
 python rtc.py enable   --window tea                  # 又想起来了
@@ -353,6 +373,9 @@ python rtc.py enable   --window tea                  # 又想起来了
 
 最后一行是重点：周期窗口没有「这件事」可以取消——它每天都在。
 要永久停用请用 `disable`。
+
+当天误取消可用 `cancel --undo` 按审计痕迹把今天这次恢复到取消前状态；痕迹只在
+当天有效，跨日不可撤销，也不会把 `disable` 永久停用的窗口复活。
 
 `complete` 与 `ack` 的区别：
 
