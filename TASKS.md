@@ -12,7 +12,7 @@
 |---|---|---|---|---|---|---|
 | T-001 | done | 仓库没有 Lint / 类型 / 覆盖率门禁，缺陷只能靠人工 review | 接入 `ruff`（Lint + 格式）与 `mypy`，`verify.ps1` 聚合，CI 执行 | `pwsh -File scripts/verify.ps1` → 0 | 2026-11-16 | 2026-11-16 |
 | T-002 | done | 覆盖率无阈值，测试只增不减的假设没有任何机器判据 | 用 `coverage.py` 测基线并接入 `verify`；2026-11-20 实测 82% / 分支 76% 后上调到目标值 | `pwsh -File scripts/check-coverage.ps1 -Python <venv>` → 0（语句 80 / 分支 70 双判定） | 2026-11-16 | 2026-11-20 |
-| T-003 | todo | 总覆盖率已达标，但局部有空洞（`rtc_plan.py` 0%、`rtc_once.py` 62%），总数字把它们盖住了 | 按模块逐个补边界用例，先补 `rtc_once` 的 plan/due 互斥路径，再给 `rtc_plan` 补入口用例 | `python -m coverage report --include="code/rtc_once.py" --fail-under=70` → 0 | 2026-11-16 | — |
+| T-003 | done | 总覆盖率已达标，但局部有空洞（`rtc_plan.py` 0%、`rtc_once.py` 62%），总数字把它们盖住了 | 按模块逐个补边界用例，先补 `rtc_once` 的 plan/due 互斥路径，再给 `rtc_plan` 补入口用例 | `python -m coverage report --include="code/rtc_plan.py" --fail-under=70` → 0（实测 100%）；`python -m coverage report --include="code/rtc_once.py" --fail-under=70` → 0（实测 93%） | 2026-11-16 | 2026-11-27 |
 | T-004 | done | `mypy` 尚未收紧到 `--strict` | 分批补注解、消 `Any`，每批一个独立提交（共 8 批：`rtc_ics` / `rtc_report` / `rtc_archive` / `rtc_history` / `rtc_metrics` / `install.py` / `rtc_brief` / `rtc_core`）；收完后把 `strict = true` 从 overrides 提到 `[tool.mypy]` 顶层 | `python -m mypy --strict code install.py` → 0 | 2026-11-16 | 2026-11-21 |
 | T-005 | done | 仓库内没有死代码检查，删了函数没人发现还有调用方 | 接入 `vulture`，置信度取 60（80 会放过真正的死函数），测试目录排除、`row_factory` 这类动态属性忽略；接入 `verify` 静态段与 CI | `python -m vulture code install.py --min-confidence 60 --ignore-names row_factory --exclude code/tests` → 0 | 2026-11-16 | 2026-11-20 |
 | T-009 | todo | 重复代码没有度量（目标 < 3%），同类逻辑散在多个模块里只能靠人眼发现 | 评估 `jscpd`（Node）与 `pylint` 重复块报告两条路，选不需要第二套包管理器的那个，接入 CI | 选定工具后：报告退出码 0，且重复率 < 3% | 2026-11-20 | — |
@@ -26,9 +26,9 @@
 | 编号 | 状态 | 问题 | 方法 | 完成判据 | 创建 | 完成 |
 |---|---|---|---|---|---|---|
 | T-010 | done | `rtc.py` 2788 行、8 个领域挤在一个文件，改一处容易误伤另一处 | 拆成 `rtc_core` / `rtc_archive` / `rtc_metrics` / `rtc_brief`，`rtc.py` 退成单命名空间薄壳（见 D-008），命令面零变化 | 149 条测试一条不改全绿；拆前/拆后 6 条命令输出逐字节一致；`rtc.py` 30 行 | 2026-11-16 | 2026-11-16 |
-| T-011 | todo | 备份方案只差恢复文档：没有 `docs/RESTORE.md`，也没真删过 `alarms.json` 演练 | 写恢复文档并做一次删除恢复演练 | 删除 `state/alarms.json` 后按文档恢复，`rtc.py status` 与备份时刻一致 → 0 | 2026-11-16 | — |
+| T-011 | done | 备份方案只差恢复文档：没有 `docs/RESTORE.md`，也没真删过 `alarms.json` 演练 | 写恢复文档并做一次删除恢复演练 | 隔离临时工作区实跑：`plan --now <ISO>` → 0、`backup --to <dir>` → 0；真删 `state/alarms.json` 后按 `docs/RESTORE.md` 第 1–5 步盖回；`status` / `status --json` / `history --month <当月>` / `schedule --month <当月>` 均 → 0，`planDate` / `rev` / 窗口列表（id、label、state、fireCount、expectFires）/ 文件指纹与备份时刻一致（实跑记录见 `docs/RESTORE.md` 6.1） | 2026-11-16 | 2026-11-27 |
 | T-012 | todo | 外部审计提出的锁实现（持久 sidecar + 操作系统持锁）尚未合并与实机验证 | 先停旧写手，再按两套锁协议不可重叠的前提合并并实测 | 两个进程并发写同一 `alarms.json`，一成一败且无静默丢写 → 0 | 2026-11-16 | — |
-| T-013 | todo | `status` 不显示备份状态，备份失败只有当天一行 stdout | 增加「上次成功 / 目标盘 / 错误」字段 | `python code/rtc.py --workspace <ws> status --json` 含 `backup` 字段 → 0 | 2026-11-16 | — |
+| T-013 | done | `status` 不显示备份状态，备份失败只有当天一行 stdout | 增加「上次成功 / 目标盘 / 错误」字段 | `python code/rtc.py --workspace <ws> status --json` 含 `backup` 字段，子键 `at`（上次成功时间）/ `written`（目标盘数）/ `git`（推送状态）/ `errors`（最近错误）→ 0；JSON 子键断言见 `code/tests/test_rtc.py` `TestBrief` | 2026-11-16 | 2026-11-27 |
 | T-014 | todo | NLU 仍不支持的周期形状：每月最后一个工作日、每年第 N 周的周几、工作日 / 节假日、隔周 / 每两周（需工作日历或 BYSETPOS 定位） | 排程层定型工作日历与 BYSETPOS 后再解析；基础天 / 周 / 月 / 年与每 N 周期已由 P4（T-019）解析 | 上述形状可经入口登记并正确重复响铃；不支持清单见 `docs/nlu-l0-l1.md` §4 | 2026-11-28 | — |
 | T-015 | todo | 裸周几 / 月锚点缺时刻时解析器固定默认 09:00，可能不符用户预期 | 入口层向用户确认时刻，或在结果里显式标注「默认 09:00」 | 缺时刻短语不再静默套默认值；用例覆盖确认 / 改时刻两条路径 | 2026-11-28 | — |
 | T-019 | doing | P4 NLU 周期接线：把天 / 周 / 月 / 年与每 N 周期表达解析为 RFC 5545 RRULE + DTSTART | `rtc_nlu` 增加 recurring 分支，`recurring` 开关门控；入口写路径与 occurrence 展开待 P3 / P5 | 五类必测 + 三类每 N + 三类拒绝 + 跨年 + 一次性回归全绿；`pwsh -File scripts/verify.ps1` → 0 | 2026-11-28 | — |
