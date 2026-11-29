@@ -4615,6 +4615,11 @@ def main(argv: list[str] | None = None) -> int:
     ss.add_argument("--now", help="按指定时刻作答（测试与回溯用；缺省取本机时钟）")
     ss.set_defaults(func=brief.cmd_status)
 
+    sno = sub.add_parser("now", help="现在几点 / 今天几号 / 什么时区（回答「今天」只能信这里）")
+    sno.add_argument("--now", help="覆盖当前时刻（ISO 8601，测试用）")
+    sno.add_argument("--json", action="store_true")
+    sno.set_defaults(func=brief.cmd_now)
+
     sl = sub.add_parser("list", help="L2 行程本查询：事件 + 旧窗口（只读）")
     sl.add_argument("--date", help="YYYY-MM-DD，查这一天")
     sl.add_argument("--year", help="YYYY，查这一年 1/1–12/31")

@@ -659,6 +659,129 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------- 「今天」的唯一来源
+
+
+_KIND_CN = {"workday": "工作日", "weekend": "周末", "holiday": "节假日 / 调休"}
+
+
+def _fallback_routine() -> dict[str, Any]:
+    """时刻表缺失时也要能回答「现在几点」——时间不该依赖业务文件在不在。"""
+    return {
+        "timezone": core.DEFAULT_TZ_NAME,
+        "tzOffset": core.DEFAULT_OFFSET,
+        "dateTypes": {
+            "workday": [1, 2, 3, 4, 5],
+            "weekend": [0, 6],
+            "holidayOverrides": [],
+        },
+        "alarmWindows": [],
+    }
+
+
+def _utc_offset(dt: datetime) -> str:
+    raw = dt.strftime("%z")
+    return f"{raw[:3]}:{raw[3:]}" if len(raw) == 5 else raw
+
+
+def _next_pending(state: dict[str, Any] | None, now: datetime, tz: Any) -> dict[str, Any] | None:
+    """账本里最近一个还没到点、也没被取消/暂停的窗口。"""
+    if not state:
+        return None
+    best: tuple[datetime, dict[str, Any]] | None = None
+    for w in state.get("windows") or []:
+        if not isinstance(w, dict) or w.get("state") != "pending":
+            continue
+        if w.get("disabled") or w.get("cancelledAt"):
+            continue
+        try:
+            start = core.parse_iso(str(w["start"]), tz)
+            end = core.parse_iso(str(w["end"]), tz)
+        except (KeyError, ValueError):
+            continue
+        if end <= now:
+            continue
+        if best is None or start < best[0]:
+            best = (start, w)
+    if best is None:
+        return None
+    start, w = best
+    return {
+        "id": w.get("id"),
+        "label": w.get("label"),
+        "at": start.isoformat(),
+        "minutesUntil": max(0, int((start - now).total_seconds() // 60)),
+    }
+
+
+def cmd_now(args: argparse.Namespace) -> int:
+    """回答「今天几号 / 现在几点 / 什么时区」——全系统唯一的权威时间源。
+
+    为什么值得单列一条命令：模型自己没有可信的「今天」，就会去翻文件猜。
+    2026-11-29 的实机事故里，它翻到历史归档目录，把 8 天前（11-21）的快照
+    当成今天汇报，还念出了那天的旧作息和旧清单。日期这件事不能靠推理，
+    只能靠一条零解析成本的命令——所以有了它。
+    """
+    warnings: list[str] = []
+    try:
+        routine = core.load_routine(read_only=True)
+    except core.Validation as e:
+        routine = _fallback_routine()
+        warnings.append(f"时刻表读不出来（{e}），按默认 {core.DEFAULT_TZ_NAME} 回答")
+    tz = core.resolve_tz(routine)
+    now = core.parse_iso(args.now, tz) if args.now else core.now_for(routine)
+    day = now.date()
+    kind = core.plan_kind(day, routine)
+    state = core.load_state()
+    plan_date = state.get("planDate") if state else None
+    stale = bool(plan_date) and plan_date != day.isoformat()
+    nxt = None if stale else _next_pending(state, now, tz)
+    tz_key = getattr(tz, "key", None)
+    tz_info = {
+        "name": core.zone_label(routine),
+        "kind": "iana" if tz_key else "fixed_offset",
+        "utcOffset": _utc_offset(now),
+    }
+    payload = {
+        "now": now.isoformat(),
+        "date": day.isoformat(),
+        "time": now.strftime("%H:%M:%S"),
+        "weekday": "周" + "一二三四五六日"[day.weekday()],
+        "dateKind": kind,
+        "timezone": tz_info,
+        "workspace": str(core.WORKSPACE),
+        "plan": {
+            "date": plan_date,
+            "rev": state.get("rev") if state else None,
+            "stale": stale,
+            "next": nxt,
+        },
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{day.isoformat()} {payload['time']} {tz_info['utcOffset']}  {payload['weekday']}")
+    tz_how = "IANA，夏令时自动跟随" if tz_key else "固定偏移（没有 IANA 名）"
+    print(f"时区  {tz_info['name']}（{tz_how}）")
+    print(f"工作区  {core.WORKSPACE}")
+    kind_cn = _KIND_CN.get(kind, kind)
+    if not state:
+        print(f"今天  {kind_cn} · 今天还没排计划（先跑 plan，今天才可能有提醒）")
+    elif stale:
+        print(f"今天  {kind_cn} · ⚠ 账本是 {plan_date} 的、不是今天——今天不会响（先跑一次 plan）")
+    elif nxt:
+        print(
+            f"今天  {kind_cn} · 计划 rev={state.get('rev')} · "
+            f"下一档 {nxt['at'][11:16]} {nxt['label']}（{_span(nxt['minutesUntil'])}后）"
+        )
+    else:
+        print(f"今天  {kind_cn} · 计划 rev={state.get('rev')} · 今天剩下的窗口都结束或取消了")
+    for msg in warnings:
+        print(f"⚠ {msg}")
+    return 0
+
+
 # ---------------------------------------------------------------- 入口
 
 
