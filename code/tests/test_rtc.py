@@ -6019,6 +6019,7 @@ rtc.register_cancel_intent(
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.intents()["intents"]), 1, "未落地的 cancel 必须留痕")
 
+
 class TestPreRemind(RtcCase):
     """FR-4.2 提前提醒：到 preRemind 时点响一次，不占普通到点次数。"""
 
@@ -6090,6 +6091,7 @@ class TestPreRemind(RtcCase):
         rc, out, err = self.cli("due", now="2026-11-10T07:00:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertNotIn("提前提醒", out, "过了 start 就不再补发提前提醒")
+
 
 class TestDdlLadder(RtcCase):
     """FR-1.5 截止阶梯：24h/12h 各响一次，跨日不补响，重复 due 不重复投递。"""
@@ -6182,6 +6184,7 @@ class TestDdlLadder(RtcCase):
         rc, _, err = self.cli("plan", now="2026-11-10T06:00:00+08:00")
         self.assertEqual(rc, 3, err)
 
+
 class TestPolicyValidation(RtcCase):
     """提前量 / 阶梯时长的形状校验。"""
 
@@ -6245,6 +6248,7 @@ class TestPolicyValidation(RtcCase):
         errs = list(jsonschema.Draft202012Validator(schema).iter_errors(good))
         self.assertEqual(errs, [], f"合法 preRemind 不该被拒：{errs[:1]}")
 
+
 class TestOldConfigUnchanged(RtcCase):
     """旧配置（不含新字段）：账本形状与输出都不允许变。"""
 
@@ -6264,6 +6268,7 @@ class TestOldConfigUnchanged(RtcCase):
         self.assertEqual(rc, 0, err)
         self.assertNotIn("提前提醒", out)
         self.assertNotIn("截止前", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
