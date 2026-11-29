@@ -77,14 +77,17 @@ class TestOnceEntry(RtcCase):
         self.assertEqual(after.get("state"), before.get("state"), "入口不许推进响铃状态")
 
     def test_bad_time_rejected(self):
-        """时刻不是 24 小时制 HH:MM：拒绝，退出码 2，时刻表不动。"""
+        """非法时刻 / 非支持短语：拒绝，退出码 2，时刻表不动。"""
         self.write_routine(base_routine())
         raw = (self.ws / "rules" / "routines.json").read_bytes()
         for bad in ("25:00", "11:61", "abc"):
             with self.subTest(bad=bad):
                 rc, _, err = self.run_once(bad, "测试")
                 self.assertEqual(rc, 2)
-                self.assertIn("24 小时制", err)
+                self.assertTrue(
+                    "24 小时制" in err or "无法识别的时间短语" in err,
+                    f"unexpected rejection message: {err}",
+                )
                 self.assertEqual((self.ws / "rules" / "routines.json").read_bytes(), raw)
 
     def test_missing_routine_rejected(self):

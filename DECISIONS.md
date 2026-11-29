@@ -224,6 +224,27 @@
 - **影响**：`code/rtc_core.py`（意图登记 / 清理 / 核对）、`code/rtc_brief.py`（status 展示）、`docs/behavior-contract.md` §5d、`docs/architecture.md`、`code/tests/`。
 - **复审条件**：ack 侧核对落地（#17 P2）时，评审本文件是否扩展为通用「用户意图簿」。
 
+## D-015 L0/L1 中文时间解析用标准库自研，不引第三方 NLU 库
+
+- **日期**：2026-11-28
+- **决策**：交互入口的中文时间短语解析（NLU L0 词表 + L1 本地时间计算）落在新模块 `code/rtc_nlu.py`，纯标准库（`re` / `datetime` / `zoneinfo`），不接 LLM、运行时零第三方依赖；判定链路保持不依赖它。
+- **背景**：需求表 FR-1.1 / FR-1.2 要求「下周三下午 3 点」「半小时后」「下个月 1 号」这类相对时间可本地录入；NFR-4.2 要求高频动作不走 LLM，NFR-4.3 要求无网可用。既有架构里「把明天八点叫我解析成结构化操作」原本划给模型层，但封闭词表内的一次性时间点可以确定性算出来，不必每次唤醒模型。
+- **被采纳**：① 封闭词表 + 正则抽取日锚点 / 时刻 / 相对时长，日期算术走本地墙钟，时长叠加走 UTC 往返；② `now` 由调用方注入，模块内部不读系统时间，保证可回归、可复现；③ 周期 / 集合类表达明确抛 `UnsupportedExpression`，不降级成单次时刻；④ 只被 `rtc_once.py` import，tick 路径隔离有静态 + 运行时双重测试断言。
+- **被否决**：① 引入通用自然时间库（dateparser / chrono 系等）——带来运行时第三方依赖，与「tick 零第三方、无网可用」冲突，且库自身的歧义口径不可控；② 直接交给 LLM 解析——违背 NFR-4.2 / 4.3，同一输入不保证同一输出，不可回归；③ 在 `rtc_core` / `rtc_due` 内联解析逻辑——判定链路会染上交互层依赖，破坏单一入口与隔离边界。
+- **检索记录**：按「标准库 → 已有依赖 → 注册表」顺序评估；标准库 `re` + `zoneinfo` 已覆盖本轮封闭词表；仓库既有依赖（jsonschema / coverage 等）与时间解析无关；未从注册表安装任何新包。
+- **影响**：`code/rtc_nlu.py`、`code/rtc_once.py`、`code/tests/test_nlu.py`、`docs/nlu-l0-l1.md`、`docs/behavior-contract.md`、`docs/README.md`、`TASKS.md` 待补台账。
+- **复审条件**：若后续接 RRULE 周期事件、裸周几缺时刻的交互确认、或 L2 模型兜底，单独立项；开放表达不在本模块内消化。
+
+## D-016 取消撤销的痕迹复用审计流，只恢复当天账本实例（FR-3.4）
+
+- **日期**：2026-11-28
+- **决策**：`cancel --undo` 的取消前快照直接取审计流里账本侧 `cancel` 事件的 `old.window`，不另建撤销底稿文件；撤销只还原今天账本里的这一次实例，不回滚 `cancel` 对时刻表的截断，也不动 `disable` 永久停用状态。
+- **背景**：FR-3.4 要求误取消当天可恢复。审计层（`feat/audit-log`，PR #110）已经在每次账本侧 `cancel` 落了 `old`/`new` 窗口快照；再存一份撤销痕迹会形成两份可能漂移的真相源。
+- **被采纳**：① 痕迹 = 审计流中最近一条 `action=cancel` / `source=cancel` 且 `old.window` 齐备的事件，按运行时区日历日判当天有效；② 恢复时逐字段还原快照，身份字段 `id` / `ocid` / `seq` 保持现状；③ 写入走既有 `rev` 乐观锁，冲突退出 2；④ 成功撤销落 `action=cancel-undo` 审计 + `kind=cancel-undo` history 事件。
+- **被否决**：① 新建 `state/cancel-traces.json` 专门存撤销底稿——与审计流重复，且多一份需要并发维护与清理的状态文件；② 撤销同时回滚时刻表截断（一次性 `disabled` / 倒计时 `canceled` / `validUntil`）——会把「只恢复今天这次」扩大成「复活整段安排」，与 I1 不复活、I3 不误消的口径冲突；未来日期要恢复走 `enable` / `add-window`；③ 给撤销开独立子命令——违反命令面稳定约定，挂在既有 `cancel --undo` 上。
+- **影响**：`code/rtc_core.py`、`code/rtc.py`、`code/rtc_audit.py`、`docs/behavior-contract.md`、测试 `code/tests/test_cancel_undo.py`。
+- **复审条件**：若后续要求跨日撤销、或撤销连带恢复未来日期，单独立项重开本决策；当前有效期口径为「当天」。
+
 ## D-017 L2 P1 事件模型先落派生影子账本，旧 JSON 真相源不动
 
 - **日期**：2026-11-28

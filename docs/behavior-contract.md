@@ -42,11 +42,11 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 | `pending` | `ringing` / `skipped` / `missed` / `cancelled` | `due` / `plan` / `cancel` |
 | `ringing` | `ringing`（下一 tick）/ `acked` / `delivered` / `missed` / `cancelled` | `due` / `ack` / `cancel` |
 | `acked` / `delivered` / `missed` / `skipped` | `pending`（**仅** `check --undo` 撤销打勾，清单未勾完） | `check` |
-| `cancelled` | 不动 | — |
+| `cancelled` | 取消前状态（**仅**当天 `cancel --undo` 按痕迹回退，见 §5d） | `cancel --undo` |
 
 三条不许发生的转换：
 
-1. 终态 → `ringing`（除 `check --undo` 那条受控回退）
+1. 终态 → `ringing`（除 `check --undo` / `cancel --undo` 两条受控回退）
 2. `acked` → 任何「重新响」
 3. 同一 `(window_id, 日期)` 同时存在两个状态
 
@@ -157,13 +157,13 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 ## 5c. 审计日志契约（`state/audit.jsonl`）
 
 - **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。
-- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
+- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
 - **字段**：
 
   | 字段 | 含义 |
   |---|---|
   | `ts` | ISO8601 带时区偏移的时间戳（沿用工作区 IANA 时区） |
-  | `action` | 动作名：`plan` / `due-fire` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `complete` / `disable` / `enable` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
+  | `action` | 动作名：`plan` / `due-fire` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
   | `target` | 逻辑作用对象：窗口 id；账本级事件用 `"-"`。**不记本机绝对路径** |
   | `actor` | `program`（cron / 程序自动写）/ `user`（交互命令直接调用）/ `model`（模型或外部适配器代操作，如 `ack --source external`） |
   | `source` | 哪个子命令（可带子路径，如 `postpone:state`、`due:promote`） |
@@ -187,6 +187,17 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警「取消没生效，需人工确认」；告警复用 #78 的 `guard.json` 节流，同一窗口同一天只投一次。
 - **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`。
 - **边界**：`ack` 侧同款核对（用户说「好了」但 ack 没落地）属 #17 P2，不在本契约范围。
+
+### 5e. 取消撤销契约（FR-3.4，`cancel --undo`）
+
+- **定位**：误取消当天可恢复。`cancel --undo` 不新增子命令，是既有 `cancel` 的受控回退；只恢复**今天账本里的这一次实例**，不是把安排永久复活。
+- **痕迹来源**：复用审计流里账本侧 `action=cancel`（`source="cancel"`）事件的 `old.window` 取消前快照，不另造撤销底稿。快照 = 窗口运行时全量字段（`state` / `fireCount` / `lastFiredAt` / `ackedAt` / `ackText` / `missedAt` / `missedReason` / `cancelledAt` / `start` / `end` / `checklist` / `checked` 等）；身份字段 `id` / `ocid` / `seq` 是 plan 分配的，撤销时保持现状不回写。
+- **有效期**：只认运行时区下**今天**的取消痕迹；昨天及更早的痕迹拒绝撤销（退出 `4`，一行说明）。账本 `planDate` 不是今天同样拒绝。
+- **恢复口径**：按快照逐字段还原当前账本实例。当前不是 `cancelled`、账本里已无该实例、找不到痕迹，都明确失败（退出 `4`），不许把任意窗口复活成 `pending`。
+- **不碰的东西**：不回滚 `cancel` 对时刻表的截断（一次性 `disabled` / 倒计时 `canceled`+`dueDate` / `validUntil` 截断）；不动同一事件的其它日期；不动 `disable` 设下的永久停用状态——永久停用没有 cancel 痕迹，undo 无法复活。需要连未来日期一起恢复的，走 `enable` / `add-window`。
+- **并发**：撤销写入走既有 `rev` 乐观锁与 sidecar 写锁；冲突按既有口径退出 `2`，不覆盖别人的写入，也不写撤销审计。
+- **留痕**：成功撤销写一条 `action=cancel-undo`（`old` = 取消态窗口快照，`new` = 恢复后窗口快照）+ history 事件 `kind=cancel-undo`。
+- **与 `disable` 的区别**：`cancel` 取消的是某次安排（当天误操作可撤销）；`disable` 关掉一类提醒（永久停用，只能 `enable` 恢复）。两者痕迹互不通用。
 
 ## 5g. L2 事件模型契约（P1 影子账本）
 
@@ -228,6 +239,12 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | 合法空日落盘、不误报 | `TestEmptyDaySemantics` |
 | 清单撤销回退（不留“已确认未勾完”） | `TestChecklist.test_undo_after_all_checked_restores_reminder` |
 | 清单勾选跨天延续 | `TestChecklist.test_checked_survives_next_day` |
+| 取消 → 撤销逐字段回到取消前状态 | `TestCancelUndo.test_undo_restores_window_field_by_field` |
+| 撤销后到点再次正常响 | `TestCancelUndo.test_undo_then_due_fires_again` |
+| 跨日 / 陈旧账本拒绝撤销 | `TestCancelUndo.test_undo_rejects_yesterday_trace`、`TestCancelUndo.test_undo_rejects_stale_ledger` |
+| 撤销冲突走既有 rev 语义、不丢写 | `TestCancelUndo.test_undo_conflict_keeps_concurrent_write` |
+| 无痕迹 / 永久停用不可凭空复活 | `TestCancelUndo.test_undo_without_trace_fails_cleanly`、`TestCancelUndo.test_undo_cannot_resurrect_disabled` |
+| cancel 与 cancel-undo 审计 old/new 可对照 | `TestCancelUndo.test_cancel_and_undo_audit_events_comparable` |
 | 稳定 ID / orphaned 事件 | `TestStableIds` |
 | 历史可查（删快照也能查） | `TestHistoryDB`、`TestOneOffNoRegen.test_history_keeps_the_record` |
 | 审计只追加、并发无撕裂、失败不阻断 | `test_audit_jsonl.py` `AuditWriterCase` |
@@ -263,6 +280,17 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - **明确选「至少一次」，不选「至多一次」**：回执晚到（渠道已送达但回执在 09:10 之后才落盘）会多出一条汇报；反向选择则是无证据就静默，用户可能整天收不到。有据可查的重复优于无据可查的失踪
 - **单一输出所有者**：`format: report`（due 直接出稿）与 `format: report-fallback`（模型先写 + 回执兜底）只能二选一，`plan` 同时看到两者直接拒绝——否则同一份汇报会在 09:00 与 09:10 各发一遍
 - 因此「cron 恒定两条」的旧约束在此处放宽为三条，且仅此一处
+
+## 8b. NLU 前端解析（L0/L1，`rtc_nlu`）
+
+- 中文时间短语解析是**交互前端翻译层**：只挂在 `rtc_once.py` 入口；`plan` / `due` /
+  tick 判定链路与 `rtc_core` 不得 import 它（静态 AST + 运行时 `sys.modules` 双重断言）。
+- 解析确定性由注入的 `now`（tz-aware datetime）保证；模块内部不读系统时间兜底，
+  同输入同 `now` 结果一致。时区走 IANA `tzinfo`，不写死固定偏移。
+- 周期 / 重复 / 集合类表达（每年、每周一三五、每月最后一个工作日、每天几点）契约
+  承载不了：明确报错「现有契约不支持：<原因>」，不硬塞、不偷偷降级成单次时刻。
+- 拒绝出口复用 `rtc_once.py` 既有失败路径，退出码 **2**；不新增退出码值。
+- 支持 / 不支持清单与歧义口径见 [nlu-l0-l1.md](nlu-l0-l1.md)。
 
 ## 9. 这份文档怎么维护
 
