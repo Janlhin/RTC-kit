@@ -29,9 +29,10 @@
 | T-011 | done | 备份方案只差恢复文档：没有 `docs/RESTORE.md`，也没真删过 `alarms.json` 演练 | 写恢复文档并做一次删除恢复演练 | 隔离临时工作区实跑：`plan --now <ISO>` → 0、`backup --to <dir>` → 0；真删 `state/alarms.json` 后按 `docs/RESTORE.md` 第 1–5 步盖回；`status` / `status --json` / `history --month <当月>` / `schedule --month <当月>` 均 → 0，`planDate` / `rev` / 窗口列表（id、label、state、fireCount、expectFires）/ 文件指纹与备份时刻一致（实跑记录见 `docs/RESTORE.md` 6.1） | 2026-11-16 | 2026-11-27 |
 | T-012 | todo | 外部审计提出的锁实现（持久 sidecar + 操作系统持锁）尚未合并与实机验证 | 先停旧写手，再按两套锁协议不可重叠的前提合并并实测 | 两个进程并发写同一 `alarms.json`，一成一败且无静默丢写 → 0 | 2026-11-16 | — |
 | T-013 | done | `status` 不显示备份状态，备份失败只有当天一行 stdout | 增加「上次成功 / 目标盘 / 错误」字段 | `python code/rtc.py --workspace <ws> status --json` 含 `backup` 字段，子键 `at`（上次成功时间）/ `written`（目标盘数）/ `git`（推送状态）/ `errors`（最近错误）→ 0；JSON 子键断言见 `code/tests/test_rtc.py` `TestBrief` | 2026-11-16 | 2026-11-27 |
-| T-014 | todo | NLU L0/L1 只覆盖一次性时间点；周期 / 重复表达（每年、每周一三五、每月最后一个工作日、每天几点）尚无承载模型 | 排程层支持 RRULE 类周期规则后，再在入口接 L1.5/L2 解析；本轮一律明确拒绝 | 周期表达可经入口登记并正确重复响铃；不支持清单见 `docs/nlu-l0-l1.md` §4 | 2026-11-28 | — |
+| T-014 | todo | NLU 仍不支持的周期形状：每月最后一个工作日、每年第 N 周的周几、工作日 / 节假日、隔周 / 每两周（需工作日历或 BYSETPOS 定位） | 排程层定型工作日历与 BYSETPOS 后再解析；基础天 / 周 / 月 / 年与每 N 周期已由 P4（T-019）解析 | 上述形状可经入口登记并正确重复响铃；不支持清单见 `docs/nlu-l0-l1.md` §4 | 2026-11-28 | — |
 | T-015 | todo | 裸周几 / 月锚点缺时刻时解析器固定默认 09:00，可能不符用户预期 | 入口层向用户确认时刻，或在结果里显式标注「默认 09:00」 | 缺时刻短语不再静默套默认值；用例覆盖确认 / 改时刻两条路径 | 2026-11-28 | — |
 | T-018 | todo | L2 P3：周期事件需要 RRULE 解析与 occurrence 展开，旧 `oneOff+expectFires+validFrom` 拼装表达不了跨月/跨年重复 | 自研 `code/rtc_rrule.py`：`parse_rrule` + `expand_occurrences`，时区感知、COUNT/UNTIL 全局预算、条数与扫描年数双硬上限；本 PR 先交付引擎，occurrence 接入 plan/due/ack 另开 PR 叠在 P1 事件模型分支上 | `python -m unittest discover -s code/tests -p test_rrule.py` → 0；闰年 2/29、月末 `-1`、序号 `BYDAY`、`COUNT`、`UNTIL` 含边界、跨年、DST 春秋切、超限、非法输入九类边界有用例且断言异常类型 | 2026-11-28 | — |
+| T-019 | doing | P4 NLU 周期接线：把天 / 周 / 月 / 年与每 N 周期表达解析为 RFC 5545 RRULE + DTSTART | `rtc_nlu` 增加 recurring 分支，`recurring` 开关门控；入口写路径与 occurrence 展开待 P3 / P5 | 五类必测 + 三类每 N + 三类拒绝 + 跨年 + 一次性回归全绿；`pwsh -File scripts/verify.ps1` → 0 | 2026-11-28 | — |
 
 ## 待裁决台账
 

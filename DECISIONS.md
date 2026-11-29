@@ -244,3 +244,22 @@
 - **被否决**：① 自研 DSL——与 `.ics` 互导要再写一层翻译，两套语义容易漂移，也背离「`.ics` 是源真相」的方向；② dateutil——成熟但带第三方依赖，其 RRULE 实现覆盖大量本阶段不需要的键，且与标准库 `zoneinfo` 的 DST 口径需要再对齐；当前子集自研边界清晰，不值得为它背依赖。
 - **影响**：新增 `code/rtc_rrule.py`、`code/tests/test_rrule.py`；`docs/behavior-contract.md` §7.1；本阶段不接 plan / due / ack，不碰存储层、NLU 与命令面。
 - **复审条件**：若后续需要 `BYSETPOS` / `BYWEEKNO` / `BYYEARDAY` 等未支持键，先评估 dateutil 替换自研引擎的成本与 DST 口径差异，再回本决策修订。
+## D-016 取消撤销的痕迹复用审计流，只恢复当天账本实例（FR-3.4）
+
+- **日期**：2026-11-28
+- **决策**：`cancel --undo` 的取消前快照直接取审计流里账本侧 `cancel` 事件的 `old.window`，不另建撤销底稿文件；撤销只还原今天账本里的这一次实例，不回滚 `cancel` 对时刻表的截断，也不动 `disable` 永久停用状态。
+- **背景**：FR-3.4 要求误取消当天可恢复。审计层（`feat/audit-log`，PR #110）已经在每次账本侧 `cancel` 落了 `old`/`new` 窗口快照；再存一份撤销痕迹会形成两份可能漂移的真相源。
+- **被采纳**：① 痕迹 = 审计流中最近一条 `action=cancel` / `source=cancel` 且 `old.window` 齐备的事件，按运行时区日历日判当天有效；② 恢复时逐字段还原快照，身份字段 `id` / `ocid` / `seq` 保持现状；③ 写入走既有 `rev` 乐观锁，冲突退出 2；④ 成功撤销落 `action=cancel-undo` 审计 + `kind=cancel-undo` history 事件。
+- **被否决**：① 新建 `state/cancel-traces.json` 专门存撤销底稿——与审计流重复，且多一份需要并发维护与清理的状态文件；② 撤销同时回滚时刻表截断（一次性 `disabled` / 倒计时 `canceled` / `validUntil`）——会把「只恢复今天这次」扩大成「复活整段安排」，与 I1 不复活、I3 不误消的口径冲突；未来日期要恢复走 `enable` / `add-window`；③ 给撤销开独立子命令——违反命令面稳定约定，挂在既有 `cancel --undo` 上。
+- **影响**：`code/rtc_core.py`、`code/rtc.py`、`code/rtc_audit.py`、`docs/behavior-contract.md`、测试 `code/tests/test_cancel_undo.py`。
+- **复审条件**：若后续要求跨日撤销、或撤销连带恢复未来日期，单独立项重开本决策；当前有效期口径为「当天」。
+
+## D-019 周期中文表达产出 RFC 5545 RRULE，解析层开关门控写路径
+
+- **日期**：2026-11-28
+- **决策**：NLU 解析器增加周期分支。封闭词表内的天 / 周 / 月 / 年与每 N 周期，产出 RFC 5545 RRULE 字符串 + 首个 occurrence 的 DTSTART；周期解析由 `recurring` 开关门控，默认关闭，入口一次性契约行为不变。
+- **背景**：FR-1.4 要求周期事件可录入；#108（D-013）只解析一次性时间点，整类周期表达被拒绝。P4 上半段先把确定性解析做掉，落库与 occurrence 展开归 P3 / P5，本层不接写路径。
+- **被采纳**：① RRULE 直接存标准字符串（`FREQ` / `BYDAY` / `BYMONTHDAY` / `BYMONTH` / `INTERVAL`），不自造 DSL；② DTSTART 取注入 now 之后的下一命中槽位，今天槽位已过则顺到下一周期；③ 周期表达缺时刻默认 09:00；④ 工作日历 / BYSETPOS / 相对月末 / 第 N 周定位 / 隔周等形状抛 `UnsupportedExpression`，不猜、不降级；⑤ 开关默认 `False`，`rtc_once.py` 零改动。
+- **被否决**：① 入口直接登记周期窗口——写路径与展开引擎未就绪，会把周期事件偷偷降级成单次；② 引入第三方自然时间库——破坏运行时零第三方依赖，且歧义口径不可控；③ 接 LLM 兜底——违背确定性与无网可用，同一输入不保证同一输出。
+- **影响**：`code/rtc_nlu.py`、`code/tests/test_nlu.py`、`docs/nlu-l0-l1.md`、`docs/behavior-contract.md`、`TASKS.md`（T-019 新增，T-014 收窄）。
+- **复审条件**：P3 展开引擎与 P5 写路径接线后，评估是否默认打开 `recurring`；BYSETPOS / 工作日历 / 节假日支持单独立项。
