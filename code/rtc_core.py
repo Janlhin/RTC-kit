@@ -29,12 +29,14 @@ import sys
 import tempfile
 import time as _time
 from collections.abc import Iterator
+from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import rtc_archive as archive
+import rtc_audit as audit
 import rtc_brief as brief
 import rtc_history as hist
 import rtc_metrics as metrics
@@ -330,6 +332,33 @@ def _record_history(
         print(f"history: 写库失败（{type(e).__name__}: {e}），本轮历史可能少一条", file=sys.stderr)
 
 
+def _audit_window(w: dict[str, Any] | None) -> dict[str, Any] | None:
+    """窗口留痕快照：深拷贝一份进审计流，避免后续原地修改污染已落盘的 old/new。"""
+    return deepcopy(w) if w is not None else None
+
+
+def _audit_state_change(state: dict[str, Any], hit: dict[str, Any] | None) -> dict[str, Any]:
+    """账本侧变更留痕：窗口快照 + 当前账本 rev，供回放重建时把 rev 也对上。"""
+    return {"rev": state.get("rev"), "window": _audit_window(hit)}
+
+
+def _audit_state_summary(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """账本留痕摘要：顶层字段 + 窗口列表 + history，供回放重建当时账本。"""
+    if not state:
+        return None
+    return {
+        "version": state.get("version"),
+        "rev": state.get("rev"),
+        "planDate": state.get("planDate"),
+        "planKind": state.get("planKind"),
+        "timezone": state.get("timezone"),
+        "generatedBy": state.get("generatedBy"),
+        "generatedAt": state.get("generatedAt"),
+        "windows": deepcopy(state.get("windows") or []),
+        "history": deepcopy(state.get("history") or []),
+    }
+
+
 def _apply_recovery(
     state: dict[str, Any],
     routine: dict[str, Any],
@@ -357,6 +386,15 @@ def _apply_recovery(
         state["rev"] = rev + 1
         atomic_write(STATE, state, expected_rev=rev)
         _record_history(state, routine, kind="recovery", window="-", note=identity, ts=now)
+        audit.record(
+            "recovery",
+            "-",
+            actor=audit.ACTOR_PROGRAM,
+            source="due:recovery",
+            new=_audit_state_summary(state),
+            reason=identity,
+            ts=now,
+        )
         hist.import_state_history(state, routine)
     else:
         # 停摆但没有可归档的窗口（同日恢复 / 合法空日）：仍留一条事件作为证据。
@@ -539,6 +577,14 @@ def _restore_from_last_backup() -> str | None:
     except (OSError, Validation, ValueError):
         return None
     seal_routine()
+    audit.record(
+        "restore-backup",
+        "routines.json",
+        actor=audit.ACTOR_PROGRAM,
+        source="self-heal",
+        new={"windows": len(data.get("alarmWindows") or [])},
+        reason="时刻表损坏，从程序底稿恢复",
+    )
 
     windows = len(data.get("alarmWindows") or [])
     msg = f"⚠️ {ROUTINE.name} 被写坏了，已从程序底稿自动恢复（{windows} 个窗口），提醒继续正常"
@@ -1833,6 +1879,15 @@ def _promote_prebuilt_plan(routine: dict[str, Any], now: datetime) -> bool:
     with contextlib.suppress(OSError):
         NEXT_STATE.unlink(missing_ok=True)
     _record_history(state, routine, kind="plan", ts=now)
+    audit.record(
+        "plan",
+        "-",
+        actor=audit.ACTOR_PROGRAM,
+        source="due:promote",
+        old=_audit_state_summary(old),
+        new=_audit_state_summary(state),
+        ts=now,
+    )
 
     if old and old.get("planDate") != today:
         prev_results = {
@@ -1950,7 +2005,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
         "windows": windows,
         "history": history,
     }
+    old_plan_summary = _audit_state_summary(old)
     atomic_write(STATE, state, expected_rev=int((old or {}).get("rev", 0)) if old else None)
+    audit.record(
+        "plan",
+        "-",
+        actor=audit.ACTOR_PROGRAM,
+        source="plan",
+        old=old_plan_summary,
+        new=_audit_state_summary(state),
+        ts=now,
+    )
     # 第一次建库时把老快照与 alarms.json 里的历史摘要灌进去——换仓库形态，历史不丢。
     if not hist.history_db().exists():
         try:
@@ -1989,6 +2054,15 @@ def cmd_plan(args: argparse.Namespace) -> int:
         removed = _prune_expired_oneoffs(rnow, today)
         if removed:
             _write_routine(rnow, rdigest)
+            audit.record(
+                "prune-expired",
+                "-",
+                actor=audit.ACTOR_PROGRAM,
+                source="plan",
+                new={"removed": removed},
+                reason="过期一次性提醒自动清理",
+                ts=now,
+            )
             print(f"plan: 已清理过期的一次性提醒 {', '.join(removed)}", file=sys.stderr)
     except (Conflict, Validation) as e:
         print(f"plan: 清理过期一次性提醒失败（{e}），不影响本次计划", file=sys.stderr)
@@ -2202,6 +2276,7 @@ def _due_eval(
 
     rev = int(state["rev"])
     changed = False
+    missed_changes: list[tuple[str, dict[str, Any]]] = []
 
     # 1) 过期未确认 → missed
     # 兜底窗口例外：过了点的兜底窗口，只要当天有「汇报已送达」的投递回执，
@@ -2210,6 +2285,7 @@ def _due_eval(
     for w in state["windows"]:
         end = datetime.fromisoformat(w["end"])
         if now > end and w["state"] in {"pending", "ringing"}:
+            prior = deepcopy(w)
             if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
                 # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为
                 # 回执晚到就被抹成「从未投递」，否则历史会失真。
@@ -2223,6 +2299,7 @@ def _due_eval(
                 w["state"] = "missed"
                 w["missedAt"] = now.isoformat()
                 w["missedReason"] = "window_expired"
+            missed_changes.append((w["id"], prior))
             changed = True
 
     # 2) 找命中窗口
@@ -2237,12 +2314,14 @@ def _due_eval(
             if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
                 # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为
                 # 回执晚到就被抹成「从未投递」，否则历史会失真。
+                prior = deepcopy(w)
                 if int(w.get("fireCount", 0)) > 0:
                     w["state"] = "delivered"
                     w.pop("missedReason", None)
                 else:
                     w["state"] = "skipped"
                     w["missedReason"] = "covered_by_receipt"
+                missed_changes.append((w["id"], prior))
                 changed = True
                 continue
             if w["id"] in stuck_ids:
@@ -2264,6 +2343,17 @@ def _due_eval(
             try:
                 atomic_write(STATE, state, expected_rev=rev)
                 _record_history(state, routine, ts=now)
+                for wid, prior in missed_changes:
+                    after = next((x for x in state["windows"] if x["id"] == wid), None)
+                    audit.record(
+                        "due-missed",
+                        wid,
+                        actor=audit.ACTOR_PROGRAM,
+                        source="due",
+                        old={"window": prior},
+                        new=_audit_state_change(state, after),
+                        ts=now,
+                    )
                 print("due: 已把过期窗口标为 missed", file=sys.stderr)
             except Conflict as e:
                 # 契约（issue #4 §11）：due 冲突保持静默，诊断走 stderr，
@@ -2286,6 +2376,7 @@ def _due_eval(
             flush_alerts()
             return 0
 
+    prior_hit = deepcopy(hit)
     hit["state"] = "ringing"
     hit["fireCount"] += 1
     hit["lastFiredAt"] = now.isoformat()
@@ -2303,6 +2394,28 @@ def _due_eval(
         print(f"due: 写入冲突（{e}），本次静默，下一 tick 重试", file=sys.stderr)
         raise _DueConflict() from e
     _record_history(state, routine, ts=now)
+    # 同一个 tick 里“过期转 missed”和“命中开火”都已提交：两边都要留痕，
+    # 否则按审计回放会把 missed 的窗口退回 pending（PR #110 复审 P2）。
+    for wid, prior in missed_changes:
+        after = next((x for x in state["windows"] if x["id"] == wid), None)
+        audit.record(
+            "due-missed",
+            wid,
+            actor=audit.ACTOR_PROGRAM,
+            source="due",
+            old={"window": prior},
+            new=_audit_state_change(state, after),
+            ts=now,
+        )
+    audit.record(
+        "due-fire",
+        hit["id"],
+        actor=audit.ACTOR_PROGRAM,
+        source="due",
+        old={"window": prior_hit},
+        new=_audit_state_change(state, hit),
+        ts=now,
+    )
     # 状态确实写下去了，才轮到投递攒着的对账告警
     flush_alerts()
 
@@ -2416,6 +2529,11 @@ def cmd_ack(args: argparse.Namespace) -> int:
             print(f"ack: 事件 {args.event_id} 已处理，跳过", file=sys.stderr)
             return 0
 
+    snooze_min = getattr(args, "snooze", None)
+    if snooze_min is not None and snooze_min <= 0:
+        print(f"ack: --snooze 必须是正整数分钟，收到 {snooze_min}", file=sys.stderr)
+        return 3
+
     rev = int(state["rev"])
     cands = []
     for w in state["windows"]:
@@ -2429,7 +2547,10 @@ def cmd_ack(args: argparse.Namespace) -> int:
             if not (start <= now <= grace_end or (w["state"] == "missed" and same_day)):
                 continue
         if w["state"] in {"acked", "delivered"}:
-            continue
+            # snooze 重复回调：已收口的目标窗口仍要能被幂等命中，不二次平移
+            already_snoozed = snooze_min is not None and int(w.get("snoozeStep") or -1) == snooze_min
+            if not already_snoozed:
+                continue
         cands.append(w)
 
     if not cands:
@@ -2440,11 +2561,44 @@ def cmd_ack(args: argparse.Namespace) -> int:
     active = [w for w in cands if w["state"] in {"pending", "ringing"}]
     pool = active if active else cands
     hit = sorted(pool, key=lambda w: w["start"])[0]
+
+    # 幂等守卫：同一窗口 + 同一天 + 同一 --snooze 值已生效 → 无副作用，不再平移/投递/留痕
+    if snooze_min is not None and int(hit.get("snoozeStep") or -1) == snooze_min:
+        print(f"ack: {hit['id']} 已生效，未重复平移", file=sys.stderr)
+        return 0
+
     if hit["state"] not in {"pending", "ringing", "missed"}:
         print(f"ack: {hit['id']} 当前状态 {hit['state']}，不改写", file=sys.stderr)
         return 4
 
-    hit["state"] = "acked"
+    prior_hit = deepcopy(hit)
+
+    if snooze_min is not None:
+        # 只平移今天这一次的账本窗口；时刻表不动，其他日子由下次 plan 从时刻表重建。
+        base_start = datetime.fromisoformat(hit["start"])
+        base_end = datetime.fromisoformat(hit["end"])
+        shifted_start = base_start + timedelta(minutes=snooze_min)
+        shifted_end = base_end + timedelta(minutes=snooze_min)
+        plan_day = date.fromisoformat(state["planDate"])
+        if shifted_start.date() != plan_day or shifted_end.date() != plan_day:
+            print(
+                f"ack: --snooze {snooze_min} 分钟会跨出 {state['planDate']}，当天内不允许跨夜平移",
+                file=sys.stderr,
+            )
+            return 3
+        hit["start"] = shifted_start.isoformat()
+        hit["end"] = shifted_end.isoformat()
+        hit["snoozeCount"] = int(hit.get("snoozeCount") or 0) + 1
+        hit["snoozeMinutes"] = int(hit.get("snoozeMinutes") or 0) + snooze_min
+        hit["snoozeStep"] = snooze_min
+        hit["snoozedAt"] = now.isoformat()
+
+    if snooze_min is not None:
+        # 推迟不是“确认完成”：新时刻仍要再响一次，所以回到 pending；
+        # 已发生的投递证据（fireCount / ackedAt / 历史 / 审计）原样保留，不清零。
+        hit["state"] = "pending"
+    else:
+        hit["state"] = "acked"
     hit["ackedAt"] = now.isoformat()
     hit["ackText"] = args.text or ""
     if args.source:
@@ -2457,8 +2611,35 @@ def cmd_ack(args: argparse.Namespace) -> int:
     except Conflict as e:
         print(f"ack: 写入冲突（{e}）", file=sys.stderr)
         return 2
-    print(f"ack: {hit['id']} 已确认", file=sys.stderr)
-    _record_history(state, routine, kind="ack", window=hit["id"], note=args.text, ts=now)
+
+    if snooze_min is not None:
+        note = f"+{snooze_min} 分钟"
+        if args.text:
+            note = f"{note}；{args.text}"
+        print(f"ack: {hit['id']} 已确认并推迟 {snooze_min} 分钟", file=sys.stderr)
+        _record_history(state, routine, kind="snooze", window=hit["id"], note=note, ts=now)
+        audit.record(
+            "snooze",
+            hit["id"],
+            actor=audit.ACTOR_MODEL if args.source == "external" else audit.ACTOR_USER,
+            source="ack:snooze",
+            old={"window": prior_hit},
+            new=_audit_state_change(state, hit),
+            reason=f"snooze {snooze_min} 分钟",
+            ts=now,
+        )
+    else:
+        print(f"ack: {hit['id']} 已确认", file=sys.stderr)
+        _record_history(state, routine, kind="ack", window=hit["id"], note=args.text, ts=now)
+        audit.record(
+            "ack",
+            hit["id"],
+            actor=audit.ACTOR_MODEL if args.source == "external" else audit.ACTOR_USER,
+            source="ack",
+            old={"window": prior_hit},
+            new=_audit_state_change(state, hit),
+            ts=now,
+        )
     res = brief.sync_brief_block(routine, state, now)
     if res.startswith(("read-failed", "write-failed")):
         print(f"brief: AGENTS.md 同步失败（{res}）", file=sys.stderr)
@@ -2510,6 +2691,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"check: 清单里没有「{args.item}」", file=sys.stderr)
         return 4
 
+    prior_hit = deepcopy(hit)
     checked = set(hit.get("checked") or [])
     if args.undo:
         checked.discard(target["id"])
@@ -2536,6 +2718,16 @@ def cmd_check(args: argparse.Namespace) -> int:
         window=hit["id"],
         item=target["id"],
         note="undo" if args.undo else None,
+        ts=now,
+    )
+    audit.record(
+        "check",
+        hit["id"],
+        actor=audit.ACTOR_USER,
+        source="check",
+        old={"window": prior_hit},
+        new=_audit_state_change(state, hit),
+        reason="undo" if args.undo else None,
         ts=now,
     )
     verb = "已取消" if args.undo else "已打勾"
@@ -2759,6 +2951,7 @@ def cmd_postpone(args: argparse.Namespace) -> int:
         return 3
 
     old_values = {k: (k in w, w.get(k)) for k in changes}
+    prior_routine = deepcopy(w)
 
     # --- 1. 改时刻表（先改这个：明天有没有提醒取决于它）
     for k, v in changes.items():
@@ -2768,6 +2961,16 @@ def cmd_postpone(args: argparse.Namespace) -> int:
     except Conflict as e:
         print(f"postpone: 时刻表已被改动（{e}），未写入", file=sys.stderr)
         return 2
+    audit.record(
+        "postpone",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="postpone",
+        old=prior_routine,
+        new=deepcopy(w),
+        reason=f"to {target.isoformat()}",
+        ts=now,
+    )
 
     # Reload after the routine commit: plan/due may have created or changed the ledger.
     try:
@@ -2780,6 +2983,7 @@ def cmd_postpone(args: argparse.Namespace) -> int:
     # 都原样保留，不能把昨天的记录改成 skipped（issue #87 第 2 条）。
     outcome = "not_planned"
     history_error: Exception | None = None
+    prior_hit: dict[str, Any] | None = None
     ledger_day = (
         _classify_postpone_ledger_day(state, today.isoformat()) if state is not None else _LEDGER_CURRENT
     )
@@ -2791,6 +2995,7 @@ def cmd_postpone(args: argparse.Namespace) -> int:
         if hit is None:
             outcome = "not_planned"
         elif hit["state"] in {"pending", "ringing"}:
+            prior_hit = deepcopy(hit)
             hit["state"] = "skipped"
             hit["missedAt"] = now.isoformat()
             hit["missedReason"] = POSTPONE_REASON
@@ -2815,6 +3020,16 @@ def cmd_postpone(args: argparse.Namespace) -> int:
                         w.pop(k, None)
                 try:
                     _write_routine(routine, post_digest)
+                    audit.record(
+                        "postpone",
+                        args.window,
+                        actor=audit.ACTOR_USER,
+                        source="postpone:rollback",
+                        old=prior_routine,
+                        new=deepcopy(w),
+                        reason="状态冲突回滚时刻表",
+                        ts=now,
+                    )
                 except Conflict as rb_err:
                     # 部分应用（退出码 3，与「校验失败」共用 3，但语义不同）：
                     # 时刻表已成功推迟到 {target}，但今日状态因并发编辑回滚失败、
@@ -2844,6 +3059,16 @@ def cmd_postpone(args: argparse.Namespace) -> int:
                 )
             except (OSError, Validation, ValueError, TypeError, AttributeError) as e:
                 history_error = e
+            audit.record(
+                "postpone",
+                args.window,
+                actor=audit.ACTOR_USER,
+                source="postpone:state",
+                old={"window": prior_hit},
+                new=_audit_state_change(state, hit),
+                reason=outcome,
+                ts=now,
+            )
         else:
             outcome = "already_fired"
 
@@ -3076,6 +3301,7 @@ def cmd_set_time(args: argparse.Namespace) -> int:
         print(f"set-time: end ({args.end or w['end']}) 必须晚于 start ({args.start})", file=sys.stderr)
         return 3
 
+    prior_w = deepcopy(w)
     w["start"] = args.start
     if args.end is not None:
         w["end"] = args.end
@@ -3089,6 +3315,14 @@ def cmd_set_time(args: argparse.Namespace) -> int:
     except Conflict as e:
         print(f"set-time: 时刻表已被改动（{e}），未写入", file=sys.stderr)
         return 2
+    audit.record(
+        "set-time",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="set-time",
+        old=prior_w,
+        new=deepcopy(w),
+    )
     print(
         f"set-time: {args.window} 改为 {args.start}"
         + (f"–{args.end}" if args.end else "")
@@ -3133,6 +3367,7 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         print(f"add-window: 窗口 {args.id} 不存在，--update 不能凭空创建", file=sys.stderr)
         return 4
 
+    prior_w = deepcopy(defs[idx]) if idx is not None else None
     w = dict(defs[idx]) if idx is not None else {"id": args.id}
     if args.label is not None:
         w["label"] = args.label
@@ -3264,6 +3499,14 @@ def cmd_add_window(args: argparse.Namespace) -> int:
     except Conflict as e:
         print(f"add-window: 时刻表已被改动（{e}），未写入", file=sys.stderr)
         return 2
+    audit.record(
+        "edit" if idx is not None else "add",
+        args.id,
+        actor=audit.ACTOR_USER,
+        source="add-window",
+        old=prior_w,
+        new=deepcopy(w),
+    )
     print(
         f"add-window: {args.id} 已写入（{w['start']}–{w['end']}，每 {interval} 分钟，"
         f"共 {computed} 次）；下次 plan 生效",
@@ -3293,6 +3536,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     if w is None:
         print(f"cancel: 时刻表里没有窗口 {args.window}", file=sys.stderr)
         return 4
+    prior_w = deepcopy(w)
     if w.get("disabled"):
         print(f"cancel: {args.window} 已经停用了", file=sys.stderr)
         return 4
@@ -3317,12 +3561,32 @@ def cmd_cancel(args: argparse.Namespace) -> int:
                 # 这个窗口只存在于那一天 → 整件事取消
                 w["disabled"] = True
                 _write_routine(routine, digest)
+                audit.record(
+                    "cancel",
+                    args.window,
+                    actor=audit.ACTOR_USER,
+                    source="cancel",
+                    old=prior_w,
+                    new=deepcopy(w),
+                    reason=f"date {target.isoformat()}",
+                    ts=now,
+                )
                 print(f"cancel: {args.window} 在 {target.isoformat()} 的那次已取消", file=sys.stderr)
                 return 0
             skip = set(w.get("skipDates") or [])
             skip.add(target.isoformat())
             w["skipDates"] = sorted(skip)
             _write_routine(routine, digest)
+            audit.record(
+                "cancel",
+                args.window,
+                actor=audit.ACTOR_USER,
+                source="cancel",
+                old=prior_w,
+                new=deepcopy(w),
+                reason=f"skip {target.isoformat()}",
+                ts=now,
+            )
             print(f"cancel: {args.window} 在 {target.isoformat()} 不再响", file=sys.stderr)
             return 0
 
@@ -3331,6 +3595,12 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
     # 取消今天这一次
     state = load_state()
+    prior_hit = None
+    if state is not None:
+        prior_hit = next(
+            (deepcopy(x) for x in state.get("windows", []) if x.get("id") == args.window),
+            None,
+        )
     outcome = _mark_state(state, args.window, "cancelled", now, CANCELLED_REASON)
     if outcome == "changed":
         # _mark_state 只在 state 存在时返回 changed
@@ -3343,6 +3613,16 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             print(f"cancel: 状态冲突（{e}）", file=sys.stderr)
             return 2
         _record_history(state, routine, kind="cancel", window=args.window, ts=now)
+        after_hit = next((x for x in state["windows"] if x.get("id") == args.window), None)
+        audit.record(
+            "cancel",
+            args.window,
+            actor=audit.ACTOR_USER,
+            source="cancel",
+            old={"window": prior_hit},
+            new=_audit_state_change(state, after_hit),
+            ts=now,
+        )
 
     # 安排本身的去留
     # 一次性窗口：取消 = 这件事不做了 → 彻底停用（它本来也只存在于某一天）
@@ -3367,6 +3647,16 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             truncated = True  # 已经到期的安排，截断后等于不再生成
     if truncated:
         _write_routine(routine, digest)
+        audit.record(
+            "cancel",
+            args.window,
+            actor=audit.ACTOR_USER,
+            source="cancel:routine",
+            old=prior_w,
+            new=deepcopy(w),
+            reason="有效期截断，以后不再生成",
+            ts=now,
+        )
 
     # 账本已真正落到终态（changed 写入成功 / 本来就是终态）→ 意图落地，删掉记录。
     # 冲突回 2、账本里没这个窗口（not_planned）时意图保留，留给 due 核对告警。
@@ -3400,8 +3690,15 @@ def cmd_complete(args: argparse.Namespace) -> int:
     if w is None:
         print(f"complete: 时刻表里没有窗口 {args.window}", file=sys.stderr)
         return 4
+    prior_w = deepcopy(w)
 
     state = load_state()
+    prior_hit = None
+    if state is not None:
+        prior_hit = next(
+            (deepcopy(x) for x in state.get("windows", []) if x.get("id") == args.window),
+            None,
+        )
     outcome = _mark_state(state, args.window, "acked", now, args.text or "")
     if outcome == "changed":
         # _mark_state 只在 state 存在时返回 changed
@@ -3421,9 +3718,29 @@ def cmd_complete(args: argparse.Namespace) -> int:
             note=args.text,
             ts=now,
         )
+        after_hit = next((x for x in state["windows"] if x.get("id") == args.window), None)
+        audit.record(
+            "complete",
+            args.window,
+            actor=audit.ACTOR_USER,
+            source="complete",
+            old={"window": prior_hit},
+            new=_audit_state_change(state, after_hit),
+            ts=now,
+        )
 
     w["disabled"] = True
     _write_routine(routine, digest)
+    audit.record(
+        "complete",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="complete:routine",
+        old=prior_w,
+        new=deepcopy(w),
+        reason="永久停用",
+        ts=now,
+    )
 
     notes = {
         "changed": "已完成，以后不再提醒",
@@ -3451,12 +3768,19 @@ def cmd_disable(args: argparse.Namespace) -> int:
     if w is None:
         print(f"disable: 时刻表里没有窗口 {args.window}", file=sys.stderr)
         return 4
+    prior_w = deepcopy(w)
     if w.get("disabled"):
         print(f"disable: {args.window} 已经停用了", file=sys.stderr)
         return 4
 
     # 今天已生成的那次也不能再响
     state = load_state()
+    prior_hit = None
+    if state is not None:
+        prior_hit = next(
+            (deepcopy(x) for x in state.get("windows", []) if x.get("id") == args.window),
+            None,
+        )
     outcome = _mark_state(state, args.window, "cancelled", now, CANCELLED_REASON)
     if outcome == "changed":
         # _mark_state 只在 state 存在时返回 changed
@@ -3469,9 +3793,29 @@ def cmd_disable(args: argparse.Namespace) -> int:
             print(f"disable: 状态冲突（{e}）", file=sys.stderr)
             return 2
         _record_history(state, routine, kind="disable", window=args.window, ts=now)
+        after_hit = next((x for x in state["windows"] if x.get("id") == args.window), None)
+        audit.record(
+            "disable",
+            args.window,
+            actor=audit.ACTOR_USER,
+            source="disable",
+            old={"window": prior_hit},
+            new=_audit_state_change(state, after_hit),
+            ts=now,
+        )
 
     w["disabled"] = True
     _write_routine(routine, digest)
+    audit.record(
+        "disable",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="disable:routine",
+        old=prior_w,
+        new=deepcopy(w),
+        reason="永久停用",
+        ts=now,
+    )
     print(f"disable: {args.window} 已停用，以后不再提醒", file=sys.stderr)
     return 0
 
@@ -3485,11 +3829,20 @@ def cmd_enable(args: argparse.Namespace) -> int:
     if w is None:
         print(f"enable: 时刻表里没有窗口 {args.window}", file=sys.stderr)
         return 4
+    prior_w = deepcopy(w)
     if not w.get("disabled"):
         print(f"enable: {args.window} 本来就是启用的", file=sys.stderr)
         return 4
     w["disabled"] = False
     _write_routine(routine, digest)
+    audit.record(
+        "enable",
+        args.window,
+        actor=audit.ACTOR_USER,
+        source="enable",
+        old=prior_w,
+        new=deepcopy(w),
+    )
     with contextlib.suppress(sqlite3.Error, OSError, ValueError, TypeError):
         hist.log_event("enable", args.window)
     print(f"enable: {args.window} 已重新启用", file=sys.stderr)
@@ -3556,6 +3909,11 @@ def main(argv: list[str] | None = None) -> int:
     sa.add_argument("--date", help="只结束 YYYY-MM-DD 这一天的窗口（外部回调必填）")
     sa.add_argument("--source", choices=["external"], help="来源；外部平台适配器用 external")
     sa.add_argument("--event-id", dest="event_id", help="幂等键；同一事件重复回调只写一次")
+    sa.add_argument(
+        "--snooze",
+        type=int,
+        help="只把今天这一次的窗口后移 N 分钟；确认与推迟在同一次调用完成，不改动时刻表",
+    )
     sa.set_defaults(func=cmd_ack)
 
     schk = sub.add_parser("check")
@@ -3639,6 +3997,10 @@ def main(argv: list[str] | None = None) -> int:
     ssch.add_argument("--month", help="YYYY-MM")
     ssch.add_argument("--json", action="store_true")
     ssch.add_argument("--json-only", action="store_true", help=argparse.SUPPRESS)
+    ssch.add_argument(
+        "--q", dest="query", metavar="关键词", help="按关键词子串过滤（窗口 id / label / 正文，大小写不敏感）"
+    )
+    ssch.add_argument("--kind", help="按窗口类型过滤：fixed / oneoff / appointment")
     ssch.set_defaults(func=brief.cmd_schedule)
 
     shis = sub.add_parser("history")
@@ -3646,6 +4008,10 @@ def main(argv: list[str] | None = None) -> int:
     shis.add_argument("--month", help="YYYY-MM")
     shis.add_argument("--range", help="<起>..<止>，两端都是 YYYY-MM-DD")
     shis.add_argument("--json", action="store_true")
+    shis.add_argument(
+        "--q", dest="query", metavar="关键词", help="按关键词子串过滤（窗口 id / label / 正文，大小写不敏感）"
+    )
+    shis.add_argument("--kind", help="按窗口类型过滤：fixed / oneoff / appointment")
     shis.set_defaults(func=brief.cmd_history)
 
     sev = sub.add_parser("events", help="看某个窗口的状态迁移轨迹（history.db 的 events 表）")
@@ -3659,6 +4025,10 @@ def main(argv: list[str] | None = None) -> int:
     sst.add_argument("--group-by", choices=["window", "date", "month"], default="window")
     sst.add_argument("--missed-only", action="store_true")
     sst.add_argument("--json", action="store_true")
+    sst.add_argument(
+        "--q", dest="query", metavar="关键词", help="按关键词子串过滤（窗口 id / label / 正文，大小写不敏感）"
+    )
+    sst.add_argument("--kind", help="按窗口类型过滤：fixed / oneoff / appointment")
     sst.set_defaults(func=brief.cmd_stats)
 
     ss = sub.add_parser("status")

@@ -2049,6 +2049,223 @@ class TestExternalAck(RtcCase):
         self.assertIn("--event-id", err)
 
 
+class TestAckSnooze(RtcCase):
+    """FR-1.6：ack --snooze 只平移今天这一次，不重排整个重复事件。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+            },
+            {
+                "id": "late",
+                "label": "夜猫",
+                "start": "23:40",
+                "end": "23:55",
+                "intervalMin": 5,
+                "expectFires": 4,
+                "ackHints": ["睡了"],
+            },
+        ]
+        self.write_routine(r)
+
+    def audit_events(self) -> list[dict]:
+        p = self.ws / "state" / "audit.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def snooze_events(self) -> list[tuple]:
+        con = sqlite3.connect(self.ws / "state" / "history.db")
+        try:
+            return con.execute(
+                "SELECT kind, note FROM events WHERE window_id=? ORDER BY id", ("wake",)
+            ).fetchall()
+        finally:
+            con.close()
+
+    def test_snooze_shifts_only_todays_occurrence(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        rc, out, err = self.cli(
+            "ack",
+            "--window",
+            "wake",
+            "--snooze",
+            "30",
+            "--text",
+            "再躺会",
+            now="2026-11-10T07:06:00+08:00",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", "交互命令 stdout 必须为空")
+        w = self.window("wake")
+        self.assertEqual(w["state"], "pending", "推迟后新时刻必须还能再响，不能直接终态 acked")
+        self.assertEqual(w["start"], "2026-11-10T07:30:00+08:00")
+        self.assertEqual(w["end"], "2026-11-10T07:55:00+08:00")
+        # 已投递的这一次不回退：fireCount / lastFiredAt 保留
+        self.assertEqual(w["fireCount"], 1)
+        self.assertEqual(w["lastFiredAt"], "2026-11-10T07:00:00+08:00")
+        self.assertIsNotNone(w["ackedAt"])
+        # 账本痕迹：次数 / 累计分钟 / 最近一次时间
+        self.assertEqual(w["snoozeCount"], 1)
+        self.assertEqual(w["snoozeMinutes"], 30)
+        self.assertEqual(w["snoozeStep"], 30)
+        self.assertIsNotNone(w["snoozedAt"])
+        # 时刻表一字未动：其他日子由下次 plan 从时刻表重建
+        routine = json.loads((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"))
+        wake_def = next(x for x in routine["alarmWindows"] if x["id"] == "wake")
+        self.assertEqual((wake_def["start"], wake_def["end"]), ("07:00", "07:25"))
+
+    def test_next_day_occurrence_is_byte_identical_to_baseline(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        # 次日 plan：窗口回到时刻表基线，不带今天的平移痕迹
+        self.cli("plan", now="2026-11-11T06:00:00+08:00")
+        w = self.window("wake")
+        self.assertEqual(w["start"], "2026-11-11T07:00:00+08:00")
+        self.assertEqual(w["end"], "2026-11-11T07:25:00+08:00")
+        self.assertEqual(w["fireCount"], 0)
+        self.assertNotIn("snoozeMinutes", w)
+        self.assertNotIn("snoozeCount", w)
+
+    def test_snooze_is_idempotent_on_repeat(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 0, err)
+        before = self.window("wake")
+        rev_before = self.state()["rev"]
+
+        rc, out, err = self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:07:00+08:00")
+        self.assertEqual(rc, 0, "同一窗口 + 同一天 + 同一 snooze 值重复调用应成功")
+        self.assertEqual(out, "")
+        self.assertIn("未重复平移", err)
+        after = self.window("wake")
+        # 累计值 / 次数 / 步长 / 起止时刻全部不变，rev 不涨
+        self.assertEqual(after["snoozeMinutes"], before["snoozeMinutes"])
+        self.assertEqual(after["snoozeCount"], before["snoozeCount"])
+        self.assertEqual(after["snoozeStep"], before["snoozeStep"])
+        self.assertEqual(after["start"], before["start"])
+        self.assertEqual(after["end"], before["end"])
+        self.assertEqual(self.state()["rev"], rev_before)
+        # 不重复留痕：审计流 / history 各只有一条 snooze
+        snooze_audit = [e for e in self.audit_events() if e["action"] == "snooze"]
+        self.assertEqual(len(snooze_audit), 1)
+        self.assertEqual([k for k, _ in self.snooze_events()], ["snooze"])
+
+    def test_snoozed_slot_fires_at_new_time_once(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+
+        rc, out, err = self.cli("due", now="2026-11-10T07:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotEqual(out, "", "推迟到的新时刻必须重新投递")
+        w = self.window("wake")
+        self.assertEqual(w["fireCount"], 2, "新槽再响一次，旧投递证据保留")
+
+        rc, out2, _ = self.cli("due", now="2026-11-10T07:31:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out2, "", "同一新槽不得重复投递")
+
+    def test_old_slot_does_not_refire_after_snooze(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        fired_before = self.window("wake")["fireCount"]
+        # 拨回旧开火点 07:10：窗口已平移到 07:30–07:55，旧槽必须静默、不重复计数
+        rc, out, _ = self.cli("due", now="2026-11-10T07:10:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "", "旧时间点不得再次投递")
+        self.assertEqual(self.window("wake")["fireCount"], fired_before)
+
+    def test_cross_midnight_snooze_rejected(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T23:40:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "late", "--snooze", "30", now="2026-11-10T23:41:00+08:00")
+        self.assertEqual(rc, 3, err)
+        w = self.window("late")
+        self.assertEqual(w["state"], "ringing")
+        self.assertEqual(w["start"], "2026-11-10T23:40:00+08:00")
+        self.assertEqual(w["end"], "2026-11-10T23:55:00+08:00")
+        self.assertNotIn("snoozeMinutes", w)
+        self.assertFalse(any(e["action"] == "snooze" for e in self.audit_events()))
+
+    def test_non_positive_snooze_rejected(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, _, _ = self.cli("ack", "--window", "wake", "--snooze", "0", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 3)
+        rc, _, _ = self.cli("ack", "--window", "wake", "--snooze", "-5", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.window("wake")["state"], "pending")
+
+    def test_plain_ack_leaves_no_snooze_trace(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        rc, out, _ = self.cli("ack", "--window", "wake", "--text", "起了", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+        w = self.window("wake")
+        self.assertEqual(w["state"], "acked")
+        for key in ("snoozeCount", "snoozeMinutes", "snoozeStep", "snoozedAt"):
+            self.assertNotIn(key, w, f"不带 --snooze 的 ack 不得留下 {key}")
+        self.assertFalse(any(e["action"] == "snooze" for e in self.audit_events()))
+
+    def test_snooze_writes_audit_and_history_records(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli(
+            "ack", "--window", "wake", "--snooze", "30", "--text", "再躺会", now="2026-11-10T07:06:00+08:00"
+        )
+        events = self.audit_events()
+        snooze = [e for e in events if e["action"] == "snooze"]
+        self.assertEqual(len(snooze), 1)
+        rec = snooze[0]
+        self.assertEqual(rec["target"], "wake")
+        self.assertEqual(rec["old"]["window"]["start"], "2026-11-10T07:00:00+08:00")
+        self.assertEqual(rec["new"]["window"]["start"], "2026-11-10T07:30:00+08:00")
+        self.assertEqual(rec["reason"], "snooze 30 分钟")
+        hist = self.snooze_events()
+        self.assertEqual([k for k, _ in hist], ["snooze"])
+        self.assertIn("+30", hist[0][1])
+
+    def test_snooze_on_pending_window_keeps_fire_count_zero(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "wake", "--snooze", "10", now="2026-11-10T06:55:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertEqual(w["state"], "pending", "从未响过的窗口推迟后仍应等待新时刻")
+        self.assertEqual(w["start"], "2026-11-10T07:10:00+08:00")
+        self.assertEqual(w["end"], "2026-11-10T07:35:00+08:00")
+        self.assertEqual(w["fireCount"], 0)
+        self.assertIsNone(w["lastFiredAt"])
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_snoozed_state_still_matches_contract(self):
+        import jsonschema
+
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        schema = json.loads((REPO / "contract" / "alarm-state.schema.json").read_text(encoding="utf-8"))
+        errs = list(
+            jsonschema.Draft202012Validator(
+                schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+            ).iter_errors(self.state())
+        )
+        self.assertEqual(errs, [], f"snooze 后的状态违反契约：{errs[:1]}")
+
+
 class TestAddWindow(RtcCase):
     """add-window：新增/更新周期窗口走命令，不再手改 routines.json。"""
 
@@ -2759,9 +2976,12 @@ class TestBrief(RtcCase):
         self.assertIn("本地 2 处 · git 已推送 · 最近无错误", out, out)
         self.assertIn("11-10 17:51", out, out)
         rc, out, err = self.cli("status", "--json")
+        self.assertEqual(rc, 0, err)
         data = json.loads(out)["backup"]
+        self.assertEqual(data["at"], "2026-11-10T17:51:38+08:00", out)
         self.assertEqual(data["written"], 2, out)
         self.assertTrue(data["git"], out)
+        self.assertEqual(data["errors"], [], out)
 
     def test_status_shows_backup_errors(self):
         """部分失败要写清哪一处、为什么，别只说「备份」两个字。"""
@@ -2777,6 +2997,13 @@ class TestBrief(RtcCase):
         rc, out, err = self.cli("status")
         self.assertEqual(rc, 0, err)
         self.assertIn("本地 1 处 · git 未推送 · 错误 1：E: 盘不可写", out, out)
+        rc, out, err = self.cli("status", "--json")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)["backup"]
+        self.assertEqual(data["at"], "2026-11-10T17:51:38+08:00", out)
+        self.assertEqual(data["written"], 1, out)
+        self.assertFalse(data["git"], out)
+        self.assertEqual(data["errors"], ["E: 盘不可写"], out)
 
     def test_manual_backup_records_itself(self):
         """手动 backup 也要记账：15:09 跑完，status 不能还报凌晨那次。
@@ -3546,6 +3773,177 @@ class TestHistoryDB(RtcCase):
         rc, out, _ = self.cli("history", "2026-11-16")
         self.assertEqual(rc, 0, out)
         self.assertIn("已确认", out)
+
+
+class TestQueryFilters(RtcCase):
+    """FR-2.3：history / schedule / stats 的 --q 关键词与 --kind 类型筛选。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+            },
+            {
+                "id": "milk",
+                "label": "买牛奶",
+                "start": "20:00",
+                "end": "20:15",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "oneOff": True,
+                "ackHints": ["好了"],
+            },
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-11-17T06:00:00+08:00")
+        self.cli("due", now="2026-11-17T07:00:00+08:00")
+        self.cli("ack", "--text", "起了", now="2026-11-17T07:01:00+08:00")
+
+    # ---- history
+
+    def test_history_q_hit_filters_results(self):
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "起床")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("起床", out)
+        self.assertNotIn("买牛奶", out)
+
+    def test_history_q_miss_is_empty_ok(self):
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "不存在的词")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("错误", err)
+        self.assertEqual(out.strip(), "2026-11-17 的执行结果（0 项）：")
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "不存在的词", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"date": "2026-11-17", "results": {}})
+
+    def test_history_kind_invalid_rejects_without_crash(self):
+        rc, _, err = self.cli("history", "2026-11-17", "--kind", "bogus")
+        self.assertEqual(rc, 4)
+        self.assertIn("fixed/oneoff/appointment", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_history_and_semantics(self):
+        rc, out, _ = self.cli("history", "2026-11-17", "--q", "起床", "--kind", "fixed", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(list(json.loads(out)["results"]), ["wake"])
+        rc, out, _ = self.cli("history", "2026-11-17", "--q", "起床", "--kind", "oneoff", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["results"], {})
+
+    def test_history_json_entry_shape_unchanged(self):
+        rc, out, err = self.cli("history", "2026-11-17", "--json")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(set(data), {"date", "results"})
+        entry = data["results"]["wake"]
+        self.assertEqual(set(entry), {"state", "fires", "ackedAt", "missedReason", "label"})
+
+    # ---- stats
+
+    def test_stats_q_and_kind(self):
+        rc, out, err = self.cli("stats", "--q", "起床", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"wake"})
+        rc, out, _ = self.cli("stats", "--kind", "fixed", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"wake"})
+        rc, out, _ = self.cli("stats", "--kind", "oneoff", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"milk"})
+
+    def test_stats_miss_is_empty_array_ok(self):
+        rc, out, err = self.cli("stats", "--q", "zzz", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), [])
+        self.assertNotIn("错误", err)
+
+    def test_stats_like_wildcards_are_literal(self):
+        for q in ("%", "_"):
+            rc, out, err = self.cli("stats", "--q", q, "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), [], f"查询 {q!r} 不应被当成通配符")
+
+    def test_history_filter_does_not_resurrect_snapshot_only_result(self):
+        path = self.ws / "state" / "schedule" / "2026-11-17.json"
+        snap = json.loads(path.read_text(encoding="utf-8"))
+        snap["windows"].append({"id": "ghost", "label": "幽灵"})
+        snap["results"]["ghost"] = {
+            "state": "acked",
+            "fires": 1,
+            "ackedAt": "2026-11-17T07:10:00+08:00",
+            "missedReason": None,
+            "label": "幽灵",
+        }
+        path.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "幽灵", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"date": "2026-11-17", "results": {}})
+
+    def test_stats_kind_invalid(self):
+        rc, _, err = self.cli("stats", "--kind", "nope")
+        self.assertEqual(rc, 4)
+        self.assertIn("fixed/oneoff/appointment", err)
+
+    # ---- schedule
+
+    def test_schedule_q_hit(self):
+        rc, out, err = self.cli("schedule", "2026-11-17", "--q", "起床")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("起床", out)
+        self.assertNotIn("买牛奶", out)
+
+    def test_schedule_kind_filters_windows(self):
+        rc, out, _ = self.cli("schedule", "2026-11-17", "--kind", "oneoff")
+        self.assertEqual(rc, 0)
+        self.assertIn("买牛奶", out)
+        self.assertNotIn("起床", out)
+        rc, out, _ = self.cli("schedule", "2026-11-17", "--kind", "fixed")
+        self.assertEqual(rc, 0)
+        self.assertIn("起床", out)
+        self.assertNotIn("买牛奶", out)
+
+    def test_schedule_kind_invalid(self):
+        rc, _, err = self.cli("schedule", "2026-11-17", "--kind", "nope")
+        self.assertEqual(rc, 4)
+        self.assertIn("fixed/oneoff/appointment", err)
+
+    def test_schedule_json_window_shape_unchanged(self):
+        rc, out, err = self.cli("schedule", "2026-11-17", "--kind", "oneoff", "--json")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(
+            set(data["windows"][0]),
+            {
+                "id",
+                "label",
+                "type",
+                "review",
+                "start",
+                "end",
+                "intervalMin",
+                "expectFires",
+                "oneOff",
+                "dueDate",
+                "ackHint",
+                "format",
+                "validFrom",
+                "validUntil",
+            },
+        )
+
+    def test_no_filter_keeps_full_output(self):
+        rc, out, err = self.cli("stats", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"wake", "milk"})
 
 
 class TestStableIds(RtcCase):
