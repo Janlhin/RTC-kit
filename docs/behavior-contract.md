@@ -56,7 +56,7 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 |---|---|---|---|
 | `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 + `state/conflicts.jsonl` |
 | `due` | 正文或空（**冲突时为空**） | 0 / 3 | stderr + `state/conflicts.jsonl` |
-| `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
+| `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
 | `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` | 空 | 0 / 2 / 3 / 4 | stderr |
 | `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
 
@@ -73,6 +73,15 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 - 运行时只用标准库 `zoneinfo`；`tzdata` 只在 dev/test 与 CI 测试层，不进运行时依赖。
 - `.ics` 导出必须带时区：UTC 瞬时用 `Z` 后缀，本地事件用 `TZID` + `VTIMEZONE`，**不允许浮动时间**。
 - `schedule --json` 仍是纯 JSON 到 stdout；退出码语义（0 / 3 / 4 等）不变。
+
+### 3.2 查询筛选（FR-2.3）
+
+`history` / `schedule` / `stats` 新增两个可选参数，只做只读过滤，不改既有参数语义与退出码：
+
+- `--q <关键词>`：窗口 id / label / 事件正文的大小写不敏感子串匹配；中文按原字符匹配、不分词。
+- `--kind <类型>`：按窗口类型精确过滤，取值集合与 `contract/alarm-state.schema.json` 的 `window.type` enum 一致：`fixed` / `oneoff` / `appointment`；`cancelled` 是覆盖在类型之上的粘性状态，不是类型。
+- 两参数同时给为 AND。过滤后空结果退出 `0`（空数组 / 空表），不当错误；非法 `--kind` 退出 `4`，stderr 给出可选类型清单。
+- 不带任何过滤参数时，文本与 `--json` 输出与改前逐字节一致；带过滤时 `--json` 顶层键与条目形状不变，只是条目变少。
 
 ## 4. 冲突策略（乐观锁）
 
@@ -109,6 +118,22 @@ python rtc.py --workspace <dir> ack \
 - 幂等键记在窗口的 `ackEventId` 上，和 `ackedAt` / `ackText` 同一次 `atomic_write` 落盘
 - 鉴权在适配器侧完成；RTC 只接收已经验过签的内部调用，不对外暴露无鉴权入口
 
+### 4.2 同日 snooze：`ack --snooze N`（FR-1.6）
+
+引用回复「推迟半小时」走已有 `ack` 子命令的可选参数 `--snooze <分钟>`，**不新增子命令**：
+
+```bash
+python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"]
+```
+
+- **只挪今天这一次**：账本里当天那次窗口的 `start` / `end` 整体后移 N 分钟，窗口内残余提醒点随窗口一起平移；`rules/routines.json` 时刻表不动，其他日子的 occurrence 由下次 `plan` 从时刻表原样重建。
+- **一次调用同时收口**：`--snooze` 与确认在同一次调用完成，不再要求先 `ack` 再 snooze；`ackedAt` 按 ack 既有口径写入，`lastFiredAt` / `fireCount` 不回退。
+- **幂等键**：窗口 id + 当天 `planDate` + 最近一次 `snoozeStep`（请求分钟数）。同一窗口、同一天、同一 `--snooze` 值重复调用 → 退出 `0`，stderr 一行「已生效，未重复平移」，不二次平移、不二次投递、不新增 history / 审计记录；账本累计值（`snoozeCount` / `snoozeMinutes` / `snoozeStep` / `snoozedAt`）不变，`rev` 不涨。
+- **不重复投递**：平移后旧时间点不再命中窗口；已投递过的这一次不会被当成新的一次再响，`fireCount` 不重复增加。
+- **跨日保护**：平移后的 `start` / `end` 必须仍落在当天 `planDate` 内；任一端跨过 24:00 即拒绝，退出 `3`，账本一字未改。`--snooze` 必须是正整数分钟；`0` / 负数同样退出 `3`（提前到更早时刻本批不支持）。
+- **留痕**：账本窗口记 `snoozeCount`（次数）/ `snoozeMinutes`（累计分钟）/ `snoozeStep`（最近一次请求分钟）/ `snoozedAt`（最近一次时刻）；`history.db` 记一条 `kind=snooze` 事件；审计流记一条 `action=snooze`，`old` / `new` 带平移前后的窗口起始时间。
+- **不带 `--snooze`**：`ack` 行为与改造前逐字节一致，不写任何 snooze 痕迹字段。
+
 ## 5. 空日契约
 
 空日（当天本来就没有该响的东西）**不是错误**，但必须留下痕迹：
@@ -132,13 +157,13 @@ python rtc.py --workspace <dir> ack \
 ## 5c. 审计日志契约（`state/audit.jsonl`）
 
 - **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。
-- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
+- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
 - **字段**：
 
   | 字段 | 含义 |
   |---|---|
   | `ts` | ISO8601 带时区偏移的时间戳（沿用工作区 IANA 时区） |
-  | `action` | 动作名：`plan` / `due-fire` / `due-missed` / `ack` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
+  | `action` | 动作名：`plan` / `due-fire` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
   | `target` | 逻辑作用对象：窗口 id；账本级事件用 `"-"`。**不记本机绝对路径** |
   | `actor` | `program`（cron / 程序自动写）/ `user`（交互命令直接调用）/ `model`（模型或外部适配器代操作，如 `ack --source external`） |
   | `source` | 哪个子命令（可带子路径，如 `postpone:state`、`due:promote`） |
@@ -151,7 +176,19 @@ python rtc.py --workspace <dir> ack \
 - **隐私**：记录不含个人信息、绝对路径、token；`target` 只用逻辑 id。
 - **遗留**：日志轮转 / 压缩策略本批不做；Event 模型迁移另有独立 lane。
 
-### 5d 取消撤销契约（FR-3.4，`cancel --undo`）
+## 5d. 意图 vs 账本核对（issue #83）
+
+#78 补的是「账本 vs 计划」对账；本节补另一半：**用户已经说要取消，但账本没落地**。
+
+- **意图先行**：`cancel --window X` 在改动账本 / 时刻表**之前**，先往 `state/intents.json` 落一条取消意图；后续写入成败都不抹掉这条记录。
+- **幂等**：幂等键 = `(window_id, 日期)`；同一天重复 `cancel` 只记一条，跨日同窗口可另记一条。
+- **TTL 当天有效**：意图带 `requestedAt`，只在登记当天生效；次日自动失效，**不许永久压制**窗口——用户改主意后窗口要能重新正常响。
+- **成功即清**：账本被真正置 `cancelled`（或窗口已是终态）后，删掉对应意图。
+- **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警「取消没生效，需人工确认」；告警复用 #78 的 `guard.json` 节流，同一窗口同一天只投一次。
+- **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`。
+- **边界**：`ack` 侧同款核对（用户说「好了」但 ack 没落地）属 #17 P2，不在本契约范围。
+
+### 5e. 取消撤销契约（FR-3.4，`cancel --undo`）
 
 - **定位**：误取消当天可恢复。`cancel --undo` 不新增子命令，是既有 `cancel` 的受控回退；只恢复**今天账本里的这一次实例**，不是把安排永久复活。
 - **痕迹来源**：复用审计流里账本侧 `action=cancel`（`source="cancel"`）事件的 `old.window` 取消前快照，不另造撤销底稿。快照 = 窗口运行时全量字段（`state` / `fireCount` / `lastFiredAt` / `ackedAt` / `ackText` / `missedAt` / `missedReason` / `cancelledAt` / `start` / `end` / `checklist` / `checked` 等）；身份字段 `id` / `ocid` / `seq` 是 plan 分配的，撤销时保持现状不回写。
@@ -197,14 +234,17 @@ python rtc.py --workspace <dir> ack \
 | 历史可查（删快照也能查） | `TestHistoryDB`、`TestOneOffNoRegen.test_history_keeps_the_record` |
 | 审计只追加、并发无撕裂、失败不阻断 | `test_audit_jsonl.py` `AuditWriterCase` |
 | 审计流回放与真实账本逐字段相等（含 rev） | `test_audit_jsonl.py` `AuditReplayCase` |
+| 同日 snooze 只挪今天这一次、幂等不二次平移、旧槽不重响、跨夜拒绝、无参 ack 零痕迹 | `TestAckSnooze` |
 | 并发写不覆盖 | `TestPostponeRollbackPreservesConcurrentEdit`、`TestLockOwnership` |
 | 重启后按 `planDate` 补建 | `TestMainlineRegression` |
+| 未落地取消意图 → due 不响 + 节流告警 + status 点名 | `TestIntentGuard` |
 
 ## 8. 明确不做
 
 - Rules Engine 框架、进程内 Scheduler、宿主侧故障注入、BDD 运行框架
 - 断网 / 网关崩溃 / Agent 超时类测试：宿主侧，脚本观测不到，写进来就是永远红的测试
 - 自建重试队列：`due` 的下一个 tick 就是重试；真正的失败（投递层）由 `delivery` 记录，不静默重发
+- `ack` 侧的「意图 vs 账本」核对：用户回复「好了」但 ack 没落地（窗口继续 pending）的兜底，属 #17 P2，不在本契约范围；本契约只覆盖 `cancel` 一侧
 
 ### 早报的模型调用是唯一的例外（issue #60 方案 B）
 
