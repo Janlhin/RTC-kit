@@ -318,6 +318,8 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 - 窗口为半开区间 `[window_from, window_to)`；返回列表按时间升序，每个 occurrence 沿用 `dtstart` 的 `tzinfo` 与时刻。
 - `COUNT` / `UNTIL` 是**全局预算**：从 `dtstart` 起数满 `COUNT` 条或越过 `UNTIL` 即停，不会因为查询窗口只截一段就重新计数。
+- `UNTIL` 的闭边界与查询窗口的半开上界相互独立：省略 `window_to` 时，恰好落在 `UNTIL` 的那一条仍然包含。
+- `WEEKLY` 每个周期内的候选按相对 `WKST` 的先后排序；`WKST=SU` 时，同周的周日排在周一之前。
 - 时区感知：`dtstart` 带时区时，每个 occurrence 保留同一 `tzinfo`；跨 DST 春切 / 秋切不漂移、不重复、不跳过。
 - 闰年 `2/29`：平年直接跳过，**不挪到 3/1**；`BYMONTHDAY=-1` 取当月最后一天；无效日（`2/30`、`4/31` 等）跳过该次。
 - 序号 `BYDAY`：`MONTHLY` / `YEARLY` 下按「当月第 n 个周几」解释，负号从尾数；裸周几在 `DAILY` / `WEEKLY` 下做星期过滤。

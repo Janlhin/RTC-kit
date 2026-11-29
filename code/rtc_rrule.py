@@ -376,7 +376,10 @@ def _iter_dates(dtstart: datetime, rrule: Rrule) -> Iterator[date]:
     elif rrule.freq == "WEEKLY":
         anchor0 = start_date - timedelta(days=(start_date.weekday() - rrule.wkst) % 7)
         week = 0
-        weekdays = sorted({spec.weekday for spec in rrule.byday} or [start_date.weekday()])
+        weekdays = sorted(
+            {spec.weekday for spec in rrule.byday} or [start_date.weekday()],
+            key=lambda wd: (wd - rrule.wkst) % 7,
+        )
         while True:
             anchor = anchor0 + timedelta(weeks=week * rrule.interval)
             guard(anchor.year)
@@ -434,12 +437,14 @@ def expand_occurrences(
             window_to = window_to.replace(tzinfo=dtstart.tzinfo)
 
     until = _normalize_until(rrule.until, dtstart)
-    upper = window_to if window_to is not None else until
+    # 查询窗口是半开区间 [window_from, window_to)，UNTIL 是闭区间上界；
+    # 两者不能合并成同一个 upper，否则省略 window_to 时会把 UNTIL 端点丢掉。
+    query_upper = window_to
 
     def in_window(occ: datetime) -> bool:
         if window_from is not None and occ < window_from:
             return False
-        return not (upper is not None and occ >= upper)
+        return not (query_upper is not None and occ >= query_upper)
 
     tz: tzinfo | None = dtstart.tzinfo
     tod: time = dtstart.time()
@@ -463,7 +468,7 @@ def expand_occurrences(
             result.append(occ)
         if rrule.count is not None and produced >= rrule.count:
             break
-        if upper is not None and occ >= upper:
+        if query_upper is not None and occ >= query_upper:
             break
 
     return result
