@@ -42,11 +42,11 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 | `pending` | `ringing` / `skipped` / `missed` / `cancelled` | `due` / `plan` / `cancel` |
 | `ringing` | `ringing`（下一 tick）/ `acked` / `delivered` / `missed` / `cancelled` | `due` / `ack` / `cancel` |
 | `acked` / `delivered` / `missed` / `skipped` | `pending`（**仅** `check --undo` 撤销打勾，清单未勾完） | `check` |
-| `cancelled` | 不动 | — |
+| `cancelled` | 取消前状态（**仅**当天 `cancel --undo` 按痕迹回退，见 §5d） | `cancel --undo` |
 
 三条不许发生的转换：
 
-1. 终态 → `ringing`（除 `check --undo` 那条受控回退）
+1. 终态 → `ringing`（除 `check --undo` / `cancel --undo` 两条受控回退）
 2. `acked` → 任何「重新响」
 3. 同一 `(window_id, 日期)` 同时存在两个状态
 
@@ -56,7 +56,7 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 |---|---|---|---|
 | `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 + `state/conflicts.jsonl` |
 | `due` | 正文或空（**冲突时为空**） | 0 / 3 | stderr + `state/conflicts.jsonl` |
-| `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
+| `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
 | `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` | 空 | 0 / 2 / 3 / 4 | stderr |
 | `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
 
@@ -74,12 +74,21 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 - `.ics` 导出必须带时区：UTC 瞬时用 `Z` 后缀，本地事件用 `TZID` + `VTIMEZONE`，**不允许浮动时间**。
 - `schedule --json` 仍是纯 JSON 到 stdout；退出码语义（0 / 3 / 4 等）不变。
 
-### 3.2 L2 事件台账存储口径（P2 / D-015）
+### 3.2 查询筛选（FR-2.3）
+
+`history` / `schedule` / `stats` 新增两个可选参数，只做只读过滤，不改既有参数语义与退出码：
+
+- `--q <关键词>`：窗口 id / label / 事件正文的大小写不敏感子串匹配；中文按原字符匹配、不分词。
+- `--kind <类型>`：按窗口类型精确过滤，取值集合与 `contract/alarm-state.schema.json` 的 `window.type` enum 一致：`fixed` / `oneoff` / `appointment`；`cancelled` 是覆盖在类型之上的粘性状态，不是类型。
+- 两参数同时给为 AND。过滤后空结果退出 `0`（空数组 / 空表），不当错误；非法 `--kind` 退出 `4`，stderr 给出可选类型清单。
+- 不带任何过滤参数时，文本与 `--json` 输出与改前逐字节一致；带过滤时 `--json` 顶层键与条目形状不变，只是条目变少。
+### 3.3 L2 事件台账存储口径（P2 / D-020）
 
 - **源真相**：`calendar/<YYYY>.ics`（RFC 5545，UTF-8 无 BOM、CRLF、75 octet 折行）。按事件 `DTSTART` 年份归文件；跨年事件在结束年份文件留一段 `X-RTC-CROSS-YEAR` 交叉引用，合并查询按 `UID` 去重，主记录取开始年份那份。
 - **只读索引**：`state/calendar-index.db` 是派生缓存，不是真相；删除整个库后 `rebuild` 可从全部 `.ics` 零成本重建。索引查询与直扫 `.ics` 逐条对账，字段不一致即以 `.ics` 为准。
 - **冲突口径**：索引与 `.ics` 不一致时**以 `.ics` 为准**；陈旧记录只剔除并往 stderr 留一行可读告警，索引不反向改写 `.ics`，读取路径不做静默重建。
-- **迁移**：`rtc_migrate.py --to-ics` 默认 dry-run；`--apply` 真跑前自动备份（`.ics` 目录、索引、影子账本 + 旧文件快照与哈希 manifest）；重跑幂等（旧 id 命中别名保留原 `UID`，不重生）；`--rollback <备份目录>` 按 manifest 恢复。旧 `routines.json` / `alarms.json` 全程只读，迁移后留在原地，不删不改。
+- **影子派生视图**：`state/events.json` 是面向旧读路径（P3 occurrence 适配器）的派生影子副本，不是真相。`--to-ics --apply` 在写完 `.ics`、重建索引后，**从 `.ics` 逐条重建这份影子视图**，保证适配器读到的核心判定字段与真相一致，不读到迁移前的陈旧快照。影子视图只背 §5c 契约字段；`.ics` 专有扩展（`summary` / `categories` / `tzid` / `unknown` / `crossYear` / `rev` / `dtstamp`）留在真相层，不进派生视图。重建幂等；迁移前已有的影子账本随备份留存，回滚时按 manifest 恢复或删除。
+- **迁移**：`rtc_migrate.py --to-ics` 默认 dry-run；`--apply` 真跑前自动备份（`.ics` 目录、索引、影子账本 + 旧文件快照与哈希 manifest）；写完 `.ics`、重建索引后接着从 `.ics` 重建影子派生视图；重跑幂等（旧 id 命中别名保留原 `UID`，不重生；影子视图事件集合与核心字段不漂移）；`--rollback <备份目录>` 按 manifest 恢复，影子产物一并还原或删除。旧 `routines.json` / `alarms.json` 全程只读，迁移后留在原地，不删不改。
 - **本批边界**：P2 只落地 `.ics` 真相层、索引重建与迁移工具；不改 `plan` / `due` / `ack` 的判定，不做 RRULE 实例展开（P3）、不接 NLU（P4）、不开放 CRUD 命令面（P5）、不做查询筛选与导出命令（P6）。
 
 ## 4. 冲突策略（乐观锁）
@@ -117,6 +126,22 @@ python rtc.py --workspace <dir> ack \
 - 幂等键记在窗口的 `ackEventId` 上，和 `ackedAt` / `ackText` 同一次 `atomic_write` 落盘
 - 鉴权在适配器侧完成；RTC 只接收已经验过签的内部调用，不对外暴露无鉴权入口
 
+### 4.2 同日 snooze：`ack --snooze N`（FR-1.6）
+
+引用回复「推迟半小时」走已有 `ack` 子命令的可选参数 `--snooze <分钟>`，**不新增子命令**：
+
+```bash
+python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"]
+```
+
+- **只挪今天这一次**：账本里当天那次窗口的 `start` / `end` 整体后移 N 分钟，窗口内残余提醒点随窗口一起平移；`rules/routines.json` 时刻表不动，其他日子的 occurrence 由下次 `plan` 从时刻表原样重建。
+- **一次调用同时收口**：`--snooze` 与确认在同一次调用完成，不再要求先 `ack` 再 snooze；`ackedAt` 按 ack 既有口径写入，`lastFiredAt` / `fireCount` 不回退。
+- **幂等键**：窗口 id + 当天 `planDate` + 最近一次 `snoozeStep`（请求分钟数）。同一窗口、同一天、同一 `--snooze` 值重复调用 → 退出 `0`，stderr 一行「已生效，未重复平移」，不二次平移、不二次投递、不新增 history / 审计记录；账本累计值（`snoozeCount` / `snoozeMinutes` / `snoozeStep` / `snoozedAt`）不变，`rev` 不涨。
+- **不重复投递**：平移后旧时间点不再命中窗口；已投递过的这一次不会被当成新的一次再响，`fireCount` 不重复增加。
+- **跨日保护**：平移后的 `start` / `end` 必须仍落在当天 `planDate` 内；任一端跨过 24:00 即拒绝，退出 `3`，账本一字未改。`--snooze` 必须是正整数分钟；`0` / 负数同样退出 `3`（提前到更早时刻本批不支持）。
+- **留痕**：账本窗口记 `snoozeCount`（次数）/ `snoozeMinutes`（累计分钟）/ `snoozeStep`（最近一次请求分钟）/ `snoozedAt`（最近一次时刻）；`history.db` 记一条 `kind=snooze` 事件；审计流记一条 `action=snooze`，`old` / `new` 带平移前后的窗口起始时间。
+- **不带 `--snooze`**：`ack` 行为与改造前逐字节一致，不写任何 snooze 痕迹字段。
+
 ## 5. 空日契约
 
 空日（当天本来就没有该响的东西）**不是错误**，但必须留下痕迹：
@@ -137,7 +162,87 @@ python rtc.py --workspace <dir> ack \
 - 恢复提示只有一条，走 `due` stdout；状态冲突未写成时不投递（沿用 due 静默口径）。
 - `due --bootstrap` 是宿主重启钩子的显式核对入口，不新增子命令；心跳新鲜或账本是今天时不伪造停摆。
 
-## 5c. L2 事件模型契约（P1 影子账本）
+## 5c. 审计日志契约（`state/audit.jsonl`）
+
+- **定位**：JSON Lines、一行一条、**只追加**的事件溯源流，用于事后追溯与按时点回放重建。它与 `state/history.db` 分工不同：history.db 是可删可重建的派生执行索引（参与统计聚合）；audit.jsonl 落盘后既有行**永不重写、永不删除、永不原地修改**。
+- **谁写**：任何一次让 `rules/routines.json` 或 `state/alarms.json` 内容发生变化的成功写操作，都必须落一条记录。覆盖：`add` / `edit` / `set-time` / `postpone` / `cancel` / `complete` / `disable` / `enable`（时刻表侧），`plan` 账本生成、`due-fire` / `due-missed`、`ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable`（账本侧），以及预排激活、恢复归档、自愈恢复底稿、过期一次性清理。纯文件搬运不记：备份、剪枝归档、快照导出、投递回执、指标库。
+- **字段**：
+
+  | 字段 | 含义 |
+  |---|---|
+  | `ts` | ISO8601 带时区偏移的时间戳（沿用工作区 IANA 时区） |
+  | `action` | 动作名：`plan` / `due-fire` / `due-pre-remind` / `due-ladder` / `due-missed` / `ack` / `snooze` / `check` / `cancel` / `cancel-undo` / `complete` / `disable` / `enable` / `postpone` / `set-time` / `add` / `edit` / `prune-expired` / `recovery` / `restore-backup` |
+  | `target` | 逻辑作用对象：窗口 id；账本级事件用 `"-"`。**不记本机绝对路径** |
+  | `actor` | `program`（cron / 程序自动写）/ `user`（交互命令直接调用）/ `model`（模型或外部适配器代操作，如 `ack --source external`） |
+  | `source` | 哪个子命令（可带子路径，如 `postpone:state`、`due:promote`） |
+  | `old` / `new` | 变更前后关键值：窗口定义或窗口运行时快照；账本侧事件包 `{rev, window}`；账本级事件带顶层字段与窗口列表 |
+  | `reason` | 可空备注（撤销打勾、冲突回滚等），不写投递正文与个人信息 |
+
+- **原子与并发**：临界区内单次 `O_APPEND` 写完整行 + 换行 + `fsync`；多进程并发追加走与时刻表/账本同一套 sidecar 互斥锁，不允许半截行或撕裂缝。
+- **失败不阻断**：审计写失败只打 stderr 一行，绝不冒泡成 Traceback、不影响主操作——审计不参与判定（与心跳、history.db 同一口径）。
+- **回放边界**：`replay_state` / `replay_routine` 是纯函数，按 `ts <= 截止时点` 折叠事件流重建当时账本/时刻表。本批**仍以 `alarms.json` / `routines.json` 为唯一真相源**，审计流不是真相源；回放只用于核对与追溯。命令行暴露方式本批未加（仅库函数），后续若开放只允许给已有命令加参数，不新增子命令。
+- **隐私**：记录不含个人信息、绝对路径、token；`target` 只用逻辑 id。
+- **遗留**：日志轮转 / 压缩策略本批不做；Event 模型迁移另有独立 lane。
+
+## 5d. 意图 vs 账本核对（issue #83）
+
+#78 补的是「账本 vs 计划」对账；本节补另一半：**用户已经说要取消，但账本没落地**。
+
+- **意图先行**：`cancel --window X` 在改动账本 / 时刻表**之前**，先往 `state/intents.json` 落一条取消意图；后续写入成败都不抹掉这条记录。
+- **幂等**：幂等键 = `(window_id, 日期)`；同一天重复 `cancel` 只记一条，跨日同窗口可另记一条。
+- **TTL 当天有效**：意图带 `requestedAt`，只在登记当天生效；次日自动失效，**不许永久压制**窗口——用户改主意后窗口要能重新正常响。
+- **成功即清**：账本被真正置 `cancelled`（或窗口已是终态）后，删掉对应意图。
+- **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警「取消没生效，需人工确认」；告警复用 #78 的 `guard.json` 节流，同一窗口同一天只投一次。
+- **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`。
+- **边界**：`ack` 侧同款核对（用户说「好了」但 ack 没落地）属 #17 P2，不在本契约范围。
+
+### 5e. 取消撤销契约（FR-3.4，`cancel --undo`）
+
+- **定位**：误取消当天可恢复。`cancel --undo` 不新增子命令，是既有 `cancel` 的受控回退；只恢复**今天账本里的这一次实例**，不是把安排永久复活。
+- **痕迹来源**：复用审计流里账本侧 `action=cancel`（`source="cancel"`）事件的 `old.window` 取消前快照，不另造撤销底稿。快照 = 窗口运行时全量字段（`state` / `fireCount` / `lastFiredAt` / `ackedAt` / `ackText` / `missedAt` / `missedReason` / `cancelledAt` / `start` / `end` / `checklist` / `checked` 等）；身份字段 `id` / `ocid` / `seq` 是 plan 分配的，撤销时保持现状不回写。
+- **有效期**：只认运行时区下**今天**的取消痕迹；昨天及更早的痕迹拒绝撤销（退出 `4`，一行说明）。账本 `planDate` 不是今天同样拒绝。
+- **恢复口径**：按快照逐字段还原当前账本实例。当前不是 `cancelled`、账本里已无该实例、找不到痕迹，都明确失败（退出 `4`），不许把任意窗口复活成 `pending`。
+- **不碰的东西**：不回滚 `cancel` 对时刻表的截断（一次性 `disabled` / 倒计时 `canceled`+`dueDate` / `validUntil` 截断）；不动同一事件的其它日期；不动 `disable` 设下的永久停用状态——永久停用没有 cancel 痕迹，undo 无法复活。需要连未来日期一起恢复的，走 `enable` / `add-window`。
+- **并发**：撤销写入走既有 `rev` 乐观锁与 sidecar 写锁；冲突按既有口径退出 `2`，不覆盖别人的写入，也不写撤销审计。
+- **留痕**：成功撤销写一条 `action=cancel-undo`（`old` = 取消态窗口快照，`new` = 恢复后窗口快照）+ history 事件 `kind=cancel-undo`。
+- **与 `disable` 的区别**：`cancel` 取消的是某次安排（当天误操作可撤销）；`disable` 关掉一类提醒（永久停用，只能 `enable` 恢复）。两者痕迹互不通用。
+
+## 5f. 提前提醒与截止阶梯（FR-4.2 / FR-1.5）
+
+两个**可选**窗口策略字段；省略时账本形状、判定与输出与旧版逐字节一致（硬指标）。
+
+**字段**
+
+- `preRemind`：时长字符串 `Nm` / `Nh`（如 `"30m"`、`"1h"`）。锚点 = 窗口当天 `start`，提前量 = 该时长；触发区间 `[start - dur, start)`，到点响一次。
+- `ddlLadder`：时长字符串数组（如 `["24h", "12h"]`），只对带 `dueDate` 的倒计时窗口生效。锚点 = 截止日当天窗口 `start`（dueDate 本身无钟点，复用现有到点时刻，不另设日终截止）；每个阶梯点 = deadline − 阶梯时长，落在该点当天响一次。
+
+**去重（幂等，NFR-1.5）**
+
+- 去重键：提前提醒 `(window_id, planDate)`；阶梯 `(window_id, planDate, 阶梯标签)`。
+- 标记落在当天账本窗口：`preRemindFiredAt` / `ladderFired`；同日 `plan --force` 重建会把标记带过去，不重响。
+- 跨日不补响：阶梯点归属它自己那天的实例；次日新账本不会替昨天的点补投。
+- 阶梯不含到点本身：截止日当天的普通到点仍由现有链路投递。
+
+**与其它状态 / 命令的关系**
+
+- 候选状态只取 `pending` / `ringing`；`acked` / `delivered` / `missed` / `skipped` / `cancelled` 不复活。同日 ack 之后不再补提前类提醒。
+- 提前类投递**不占 `fireCount`**，也不改窗口终态：响完仍是 `pending`，等到点再走普通链路。
+- 截止日之前的阶梯点若落在当天普通到点槽位上（如 24h 前 = 前一天同一时刻），该次阶梯投递顶替当天普通到点（`fireCount` 顶到 `expectFires`），避免同晚重复响；截止日当天的阶梯不压晚上的到点。
+- 摘要 / 早报 / 复盘日实例不参与提前类判定。
+
+**投递类型必须可区分**
+
+- 输出：提前提醒挂「（提前提醒：距开始还有 N 分钟/小时）」；阶梯挂「（截止前 24h 提醒）」；普通到点不带后缀。
+- 审计 `action`：`due-pre-remind`（`reason` = 提前量原值）、`due-ladder`（`reason` = 阶梯标签）；普通到点仍是 `due-fire`。
+- history events `kind`：`pre-remind` / `ladder`。
+
+**待裁决口径（本批先按下列默认实现，拍板后再改）**
+
+1. 阶梯锚点：当前锚定「截止日窗口 `start`」；若产品要以「截止日 23:59 日终」为锚，需要改锚点并配合过期扫描，另开 lane。
+2. 阶梯列表不含到点本身；是否要把「到点」作为最后一个显式阶梯点，待裁决。
+3. 同一窗口同时配 `preRemind` 与 `ddlLadder`、同一 tick 命中多个候选时，优先级：阶梯 > 提前提醒 > 普通到点；同类取离现在最近的点。
+
+## 5g. L2 事件模型契约（P1 影子账本）
 
 > 状态：P1 落地离线投影；**P2 起 `.ics` 为源真相**，`state/events.json` 转为只读缓存视图。本章节字段口径在 P2 不推翻。
 
@@ -147,10 +252,50 @@ python rtc.py --workspace <dir> ack \
 - `end` 缺省时长（A5）：`end` 缺省默认与 `start` 同刻（零时长事件），不在适配器里藏默认分钟数；旧窗口 `end` 缺省同样回退 `start`。
 - `.ics` 往返边界（A6）：`createdAt` / `updatedAt` / `source` 是本地投影留痕，**不随 `.ics` 走**；交换格式只带 RFC `DTSTAMP`（修订时间戳）与 `X-RTC-REV`；`source`（`routineId` / `ledgerDate`）属内部溯源，不进 `.ics` 属性。
 - UID 算法取舍（A7）：P1 不收敛新旧两套算法。新层 `uid` 是 UUIDv4 + `@rtc-kit` 的稳定身份；旧 `ocid` / `id` 进 `aliases` 兼容读取；旧导出的 `id-<开始时间>@rtc-kit` 回退算法只作兼容读取，P2 `.ics` 改读新模型后统一使用新 `uid`。
-- 真相边界：P1 旧 `rules/routines.json` + `state/alarms.json` 仍是唯一真相；`events.json` 是派生影子副本，**派生永不反写真相**（沿用 §五 规则 1）。迁移只读旧文件，不回写。
-- 迁移四条性质：默认 dry-run；真跑前自动备份（manifest 留源文件哈希）；幂等（别名 / uid 已存在则跳过，不换 uid、不产生第二份）；`--rollback <备份目录>` 可恢复（迁移前无影子账本的，回滚删除本次产物）。
+- 真相边界：P1 旧 `rules/routines.json` + `state/alarms.json` 仍是唯一真相；`events.json` 是派生影子副本，**派生永不反写真相**（沿用 §五 规则 1）。迁移只读旧文件，不回写；影子视图由 `.ics` 重建，同样不反向回写 `.ics` 或旧文件。
+- 迁移四条性质：默认 dry-run；真跑前自动备份（manifest 留源文件哈希）；幂等（别名 / uid 已存在则跳过，不换 uid、不产生第二份）；`--rollback <备份目录>` 可恢复（迁移前无影子账本的，回滚删除本次产物）。P2 `--to-ics` 在写 `.ics`、重建索引后接着从 `.ics` 重建影子视图（见 §3.3）。
 - 热路径边界：`rtc_events` / `rtc_migrate` **不得**被 `plan` / `due` / `ack` tick 路径 import；有静态断言测试守住。
-- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `report` 的 stdout + stderr + 退出码，迁移前后逐字节一致（golden 用例按 SHA256 比对）。
+- 旧命令面零改动：`status` / `history` / `schedule` / `due` / `report` 的 stdout + stderr + 退出码，迁移前后逐字节一致（golden 用例按 SHA256 比对）。P2 另补空工作区（无 `events.json` / 无 `calendar/`）五条命令与 `origin/main` 基线的 SHA256 golden 对照；CI 浅克隆拿不到 main ref 时退化为当前 code 两遍自比。
+
+## 5d. L2 事件 CRUD 与提醒策略契约（P5）
+
+> 状态：P5 落地事件级写命令；occurrence 粒度完成 / 平移留 P3，`.ics` 真相源留 P2，自然语言短语解析留 P4。本章节命令面在后续 phase 只增不改旧语义。
+
+### 5d.1 命令面（事件级，结构化参数）
+
+- `create`：新建一条事件。参数 `--title`（必填）、`--start` / `--end`（带偏移 ISO 8601）、`--rrule`（RFC 5545 字符串，省略 = 一次性）、`--owner`（默认 `self`，替别人记 `other:<name>`）、`--deadline`（`YYYY-MM-DD`，可空）、`--pre-remind N`、`--ddl-ladder N`（可重复）、`--snooze N`、`--uid`（幂等重放用，缺省自动生成）、`--now`。校验不通过退出 `3`；同 uid 已存在则幂等返回 `0`，不产生第二条、不涨审计 / history。
+- 解析器映射口径（P4 接 create 时）：解析器输出 `dtstart`（tz-aware datetime），落账为 `event.start = parsed.dtstart.isoformat()`；`end` 按窗口宽度 / 入参派生。`dtstart` 与契约字段 `start` 是命名差异、不是语义冲突；契约不迁就解析器改名，解析器也不反改影子账本字段。
+- `edit`：按 `--uid` 或 `--alias`（旧 id / 别名）局部更新；只改给了的参数，未给的字段保持原样。改完整包过事件契约；找不到事件退出 `4`。
+- `complete`：`--uid` / `--alias` 把事件标 `done`；已是 `done` 时幂等返回 `0`，不重复留痕。occurrence 粒度的「只完成这一次」留 P3 接线。
+- `cancel`：窗口级取消行为一字不变；`--uid` / `--alias` 取消事件，`done` / `missed` 终态不可再取消（退出 `4`）。`--undo` 撤销当天的事件取消（见 5d.3）。
+- 旧子命令与退出码语义不变：窗口级 `cancel --window` / `complete --window` 走原路径；窗口级撤销（#113）与窗口级 snooze（#114）未在本 lane 接线。
+
+### 5d.2 写操作留痕与并发
+
+- 每个写命令成功后落一条审计（`action` + `target` + `old` / `new` + `actor` + `source`），并写一条 history 事件；审计 / history 失败不阻断主流程，只在 stderr 打一行（沿用 #110 口径）。
+- 并发守卫：读账本时记内容摘要，写盘前在排他锁内复核摘要；被别人改过就抛 `Conflict`（退出 `2`），磁盘内容不被静默覆盖。`events.json` 写临时文件后原子替换，半写 / 坏写可由加载层兜底识别。
+- 审计动作名：`create` / `edit` / `complete` / `cancel` / `cancel-undo`；`source` 前缀 `event:`。
+
+### 5d.3 撤销（undo）口径
+
+- `cancel --uid <uid> --undo` 按当天审计快照逐字段还原取消前状态；`uid` / `aliases` / `createdAt` 保持不变。
+- 只当天有效：痕迹时间戳换算到运行时区日历日，跨日拒绝（退出 `4`）；跨日恢复走后续 `enable` 口径，本版本不提供。
+- 无痕迹 / 事件当前不是 `cancelled`：无痕迹失败，退出 `4`，账本与审计不新增条目。
+
+### 5d.4 提醒策略（`reminderPolicy`）
+
+- `preRemind`：`{ "minutesBefore": N }`，锚点为事件 `start`；到点单独一档，不与到点提醒合并。
+- `ddlLadder`：截止阶梯提前量分钟数数组（`≥0`，去重升序）；以 `deadline` 为锚点。
+- `snooze`：`{ "minutes": N }` 默认 snooze 时长（`≥1`）。
+- 同 tick 档位优先级：阶梯预警 > 提前提醒 > 到点提醒；同一时刻重合只取最早一条。实际档位计算与 occurrence 平移由 P3 / due lane 落地；本版本只把策略形状落进事件记录。
+- 事件级 occurrence snooze 的幂等键 =（事件 uid，日期，目标时刻）；只往后推、同一天，occurrence 粒度实现留 P3，届时与窗口级 #114 收敛去重。
+
+### 5d.5 边界与缺口
+
+- 本阶段不写 `.ics`；`events.json` 仍是影子账本，`create` 落库时标注「待 P2 接管」。
+- 不做 occurrence 展开；`recurring` 事件的 `complete` / `cancel` 只改事件级状态，后续 occurrence 不受影响（P3 接线后再分粒度）。
+- 不接 NLU 短语；命令面只收结构化参数，自然语言解析在 P4。
+- 不做 year / range 查询与 `.ics` 导出（P6）。
 
 ## 5d. L2 P6 查询契约（`list` / `show` / `export`）
 
@@ -195,8 +340,20 @@ python rtc.py --workspace <dir> ack \
 | 合法空日落盘、不误报 | `TestEmptyDaySemantics` |
 | 清单撤销回退（不留“已确认未勾完”） | `TestChecklist.test_undo_after_all_checked_restores_reminder` |
 | 清单勾选跨天延续 | `TestChecklist.test_checked_survives_next_day` |
+| 取消 → 撤销逐字段回到取消前状态 | `TestCancelUndo.test_undo_restores_window_field_by_field` |
+| 撤销后到点再次正常响 | `TestCancelUndo.test_undo_then_due_fires_again` |
+| 跨日 / 陈旧账本拒绝撤销 | `TestCancelUndo.test_undo_rejects_yesterday_trace`、`TestCancelUndo.test_undo_rejects_stale_ledger` |
+| 撤销冲突走既有 rev 语义、不丢写 | `TestCancelUndo.test_undo_conflict_keeps_concurrent_write` |
+| 无痕迹 / 永久停用不可凭空复活 | `TestCancelUndo.test_undo_without_trace_fails_cleanly`、`TestCancelUndo.test_undo_cannot_resurrect_disabled` |
+| cancel 与 cancel-undo 审计 old/new 可对照 | `TestCancelUndo.test_cancel_and_undo_audit_events_comparable` |
 | 稳定 ID / orphaned 事件 | `TestStableIds` |
 | 历史可查（删快照也能查） | `TestHistoryDB`、`TestOneOffNoRegen.test_history_keeps_the_record` |
+| 审计只追加、并发无撕裂、失败不阻断 | `test_audit_jsonl.py` `AuditWriterCase` |
+| 审计流回放与真实账本逐字段相等（含 rev） | `test_audit_jsonl.py` `AuditReplayCase` |
+| 提前提醒到点响一次、不占普通到点次数、同日 ack 后不补 | `TestPreRemind` |
+| 阶梯 24h/12h 各响一次、重复 due 不重复、跨日不补响、计数断言 | `TestDdlLadder` |
+| 旧配置账本形状与输出零变化 | `TestOldConfigUnchanged` |
+| 同日 snooze 只挪今天这一次、幂等不二次平移、旧槽不重响、跨夜拒绝、无参 ack 零痕迹 | `TestAckSnooze` |
 | 并发写不覆盖 | `TestPostponeRollbackPreservesConcurrentEdit`、`TestLockOwnership` |
 | 重启后按 `planDate` 补建 | `TestMainlineRegression` |
 | L2 P1 事件投影 / 别名 / 迁移四条性质 | `test_events_p1.py` 的 `TestWindowProjection`、`TestMigrationSkeleton` |
@@ -204,6 +361,7 @@ python rtc.py --workspace <dir> ack \
 | 往返七字段过契约；`rev` 重入 +1、JSON 往返守恒、负 `rev` 被拒 | `TestEventSchema.test_roundtrip_fields_validate`、`TestWindowProjection.test_rev_increments_on_reupsert_and_survives_round_trip`、`TestEventSchema.test_rejects_negative_rev` |
 | 迁移前后五条旧命令逐字节一致 | `TestGoldenRegression.test_five_commands_byte_identical_after_migration` |
 | tick 热路径不 import 事件栈 | `TestHotPathImportGuard` |
+| 未落地取消意图 → due 不响 + 节流告警 + status 点名 | `TestIntentGuard` |
 | L2 P6 区间（日 / 年 / 区间）与跨年两侧归属 | `test_query_p6.py` 的 `TestListScopes` |
 | L2 P6 周期事件按 occurrence 实例展开、`ocid` 与跨年实例；条数预算超限退出 4 | `TestOccurrenceExpansion` |
 | L2 P6 筛选 `--q` / `--kind` / `--owner` 与 AND 组合 | `TestListFilters` |
@@ -234,6 +392,8 @@ python rtc.py --workspace <dir> ack \
 
 - 窗口为半开区间 `[window_from, window_to)`；返回列表按时间升序，每个 occurrence 沿用 `dtstart` 的 `tzinfo` 与时刻。
 - `COUNT` / `UNTIL` 是**全局预算**：从 `dtstart` 起数满 `COUNT` 条或越过 `UNTIL` 即停，不会因为查询窗口只截一段就重新计数。
+- `UNTIL` 的闭边界与查询窗口的半开上界相互独立：省略 `window_to` 时，恰好落在 `UNTIL` 的那一条仍然包含。
+- `WEEKLY` 每个周期内的候选按相对 `WKST` 的先后排序；`WKST=SU` 时，同周的周日排在周一之前。
 - 时区感知：`dtstart` 带时区时，每个 occurrence 保留同一 `tzinfo`；跨 DST 春切 / 秋切不漂移、不重复、不跳过。
 - 闰年 `2/29`：平年直接跳过，**不挪到 3/1**；`BYMONTHDAY=-1` 取当月最后一天；无效日（`2/30`、`4/31` 等）跳过该次。
 - 序号 `BYDAY`：`MONTHLY` / `YEARLY` 下按「当月第 n 个周几」解释，负号从尾数；裸周几在 `DAILY` / `WEEKLY` 下做星期过滤。
@@ -282,6 +442,7 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - Rules Engine 框架、进程内 Scheduler、宿主侧故障注入、BDD 运行框架
 - 断网 / 网关崩溃 / Agent 超时类测试：宿主侧，脚本观测不到，写进来就是永远红的测试
 - 自建重试队列：`due` 的下一个 tick 就是重试；真正的失败（投递层）由 `delivery` 记录，不静默重发
+- `ack` 侧的「意图 vs 账本」核对：用户回复「好了」但 ack 没落地（窗口继续 pending）的兜底，属 #17 P2，不在本契约范围；本契约只覆盖 `cancel` 一侧
 
 ### 早报的模型调用是唯一的例外（issue #60 方案 B）
 
@@ -297,6 +458,21 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - **明确选「至少一次」，不选「至多一次」**：回执晚到（渠道已送达但回执在 09:10 之后才落盘）会多出一条汇报；反向选择则是无证据就静默，用户可能整天收不到。有据可查的重复优于无据可查的失踪
 - **单一输出所有者**：`format: report`（due 直接出稿）与 `format: report-fallback`（模型先写 + 回执兜底）只能二选一，`plan` 同时看到两者直接拒绝——否则同一份汇报会在 09:00 与 09:10 各发一遍
 - 因此「cron 恒定两条」的旧约束在此处放宽为三条，且仅此一处
+
+## 8b. NLU 前端解析（L0/L1，`rtc_nlu`）
+
+- 中文时间短语解析是**交互前端翻译层**：只挂在 `rtc_once.py` 入口；`plan` / `due` /
+  tick 判定链路与 `rtc_core` 不得 import 它（静态 AST + 运行时 `sys.modules` 双重断言）。
+- 解析确定性由注入的 `now`（tz-aware datetime）保证；模块内部不读系统时间兜底，
+  同输入同 `now` 结果一致。时区走 IANA `tzinfo`，不写死固定偏移。
+- 周期表达分两层：基础天 / 周 / 月 / 年与每 N 周期可在 `recurring=True` 下解析为
+  RFC 5545 `rrule` + 首个 occurrence 的 `dtstart`；需要工作日历 / BYSETPOS /
+  相对月末 / 第 N 周定位的形状（每月最后一个工作日、每年第 3 周的周三、工作日、
+  节假日、隔周）契约承载不了：明确报错「现有契约不支持：<原因>」，不硬塞、不偷偷降级。
+- 周期写路径尚未接入：`recurring` 开关默认关闭，入口一次性契约下周期短语仍拒绝；
+  落库与 occurrence 展开由 P3 / P5 接线。
+- 拒绝出口复用 `rtc_once.py` 既有失败路径，退出码 **2**；不新增退出码值。
+- 支持 / 不支持清单与歧义口径见 [nlu-l0-l1.md](nlu-l0-l1.md)。
 
 ## 9. 这份文档怎么维护
 

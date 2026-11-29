@@ -343,6 +343,25 @@ class TestRoutineEventCoexistence(OccurrenceCase):
         self.plan("2026-11-30T06:00:00+08:00")
         self.assertEqual(len(self.windows()), 2, "身份对不上的同时刻窗口不得去重")
 
+    def test_same_wall_clock_different_offset_not_deduped(self):
+        # 同为 09:00 墙钟，但 +08:00 与 +00:00 相隔八小时，不是同一个触发时刻。
+        self.write_routine(base_routine(alarmWindows=[self._old_window("yoga", "yoga")]))
+        self.write_events(
+            [
+                event(
+                    U1,
+                    "FREQ=WEEKLY;BYDAY=MO",
+                    "2026-11-30T09:00:00+00:00",
+                    "2026-11-30T09:15:00+00:00",
+                    aliases=["yoga"],
+                )
+            ]
+        )
+        self.plan("2026-11-30T06:00:00+08:00")
+        wins = self.windows()
+        self.assertEqual(len(wins), 2, "墙钟相同但偏移不同的窗口不得当成重复")
+        self.assertIn("yoga", {w["id"] for w in wins}, "旧窗口必须保留")
+
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

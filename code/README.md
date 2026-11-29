@@ -12,8 +12,9 @@
 | `rtc_events.py` | L2 事件模型：旧窗口投影成一等公民 Event、双向别名表（P1 影子账本，P2 起 `.ics` 为准后转为只读缓存视图） | 仅标准库 |
 | `rtc_ics.py` | RFC 5545 iCalendar：旧当天状态只读导出；P2 双向层——`calendar/<YYYY>.ics` 序列化/解析、一年一文件、跨年交叉段 | 仅标准库 |
 | `rtc_calindex.py` | L2 事件 SQL 只读索引：`state/calendar-index.db`，`rebuild` 从全部 `.ics` 重建，与直扫逐条对账 | 仅标准库 |
-| `rtc_migrate.py` | 离线迁移工具：旧窗口 → 事件影子账本（P1）；`--to-ics` 迁到 `.ics` + 索引（P2，dry-run/备份/幂等/rollback） | 仅标准库 |
+| `rtc_migrate.py` | 离线迁移工具：旧窗口 → 事件影子账本（P1）；`--to-ics` 迁到 `.ics` + 索引，并从 `.ics` 重建影子视图（P2，dry-run/备份/幂等/rollback） | 仅标准库 |
 | `rtc_recovery.py` | 停摆恢复：陈旧心跳 + 账本滞后双证据识别、停摆期间错过的窗口归档、恢复提示文本 | 仅标准库 |
+| `rtc_event_cmd.py` | L2 P5 事件级 CRUD：`create` / `edit` / `complete` / `cancel`（含当天 `--undo`）+ owner / deadline / reminderPolicy；事件写命令层，不进 tick 热路径 | 仅标准库 |
 | `rtc_query.py` | L2 P6 只读查询：事件 + 旧窗口合并视图，日期/年份/区间与关键词/类型/归属筛选；`recurring` 交 `rtc_rrule` 按区间展开 occurrence 实例（带 `ocid`），`show` 按事件定义返回，`export --ics` 走 P2 序列化层；不写状态、不进 tick 热路径 | 仅标准库 |
 | `rtc_brief.py` | 行程简报（写回 `AGENTS.md`）与 `schedule` / `history` / `events` / `stats` / `status` 的展示 | 仅标准库 |
 | `rtc_rrule.py` | RFC 5545 RRULE 解析与 occurrence 展开引擎（纯确定性，不读写账本） | 仅标准库 |
@@ -48,6 +49,11 @@ python rtc.py --workspace <dir> cancel   travel                # 取消一个安
 python rtc.py --workspace <dir> complete travel --text "打完了"  # 完成 + 停用
 python rtc.py --workspace <dir> disable  tea                   # 永不提醒
 python rtc.py --workspace <dir> enable   tea                   # 又想起来了
+python rtc.py create --title 看牙 --start 2026-12-01T15:00:00+08:00 --end 2026-12-01T15:30:00+08:00
+python rtc.py edit --uid <uid> --title 洗牙
+python rtc.py complete --uid <uid>
+python rtc.py cancel --uid <uid>
+python rtc.py cancel --uid <uid> --undo
 ```
 
 契约：**stdout 为空即静默**；诊断信息全部走 stderr；退出码 `0` 正常 / `2` 状态冲突 / `3` 校验失败或部分应用 / `4` 无匹配窗口。
@@ -215,6 +221,23 @@ python rtc.py history 2026-11-13            # 那天的执行结果
 python rtc.py history  --month 2026-11      # 那个月的汇总
 python rtc.py history  2026-11-13 --json    # 机器可读
 ```
+
+### 按条件筛选（FR-2.3）
+
+`history` / `schedule` / `stats` 都支持两个可选过滤参数；不带时输出与原先逐字节一致：
+
+- `--q <关键词>`：在窗口 id、label 与事件正文里做大小写不敏感的子串匹配；中文按原字符匹配、不分词。
+- `--kind <类型>`：按窗口类型精确过滤，取值 `fixed`（周期）/ `oneoff`（一次性）/ `appointment`（预约倒计时），与契约里的类型枚举一致，不新造类型名。
+- 两个参数同时给时是 **AND**：必须同时命中才保留。过滤后没有命中属于正常结果，退出码仍是 `0`，输出空数组 / 空表，不算错误。
+
+```bash
+python rtc.py history 2026-11-17 --q 起床
+python rtc.py history 2026-11-17 --kind fixed
+python rtc.py schedule 2026-11-17 --q 起床 --kind fixed
+python rtc.py stats --q 起床 --kind oneoff
+```
+
+`--json` 的顶层键与条目形状不变，只是命中的条目变少；非法 `--kind` 给出清晰提示并退出 `4`，不会崩溃。
 
 输出：
 

@@ -2049,6 +2049,223 @@ class TestExternalAck(RtcCase):
         self.assertIn("--event-id", err)
 
 
+class TestAckSnooze(RtcCase):
+    """FR-1.6：ack --snooze 只平移今天这一次，不重排整个重复事件。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+            },
+            {
+                "id": "late",
+                "label": "夜猫",
+                "start": "23:40",
+                "end": "23:55",
+                "intervalMin": 5,
+                "expectFires": 4,
+                "ackHints": ["睡了"],
+            },
+        ]
+        self.write_routine(r)
+
+    def audit_events(self) -> list[dict]:
+        p = self.ws / "state" / "audit.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def snooze_events(self) -> list[tuple]:
+        con = sqlite3.connect(self.ws / "state" / "history.db")
+        try:
+            return con.execute(
+                "SELECT kind, note FROM events WHERE window_id=? ORDER BY id", ("wake",)
+            ).fetchall()
+        finally:
+            con.close()
+
+    def test_snooze_shifts_only_todays_occurrence(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        rc, out, err = self.cli(
+            "ack",
+            "--window",
+            "wake",
+            "--snooze",
+            "30",
+            "--text",
+            "再躺会",
+            now="2026-11-10T07:06:00+08:00",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "", "交互命令 stdout 必须为空")
+        w = self.window("wake")
+        self.assertEqual(w["state"], "pending", "推迟后新时刻必须还能再响，不能直接终态 acked")
+        self.assertEqual(w["start"], "2026-11-10T07:30:00+08:00")
+        self.assertEqual(w["end"], "2026-11-10T07:55:00+08:00")
+        # 已投递的这一次不回退：fireCount / lastFiredAt 保留
+        self.assertEqual(w["fireCount"], 1)
+        self.assertEqual(w["lastFiredAt"], "2026-11-10T07:00:00+08:00")
+        self.assertIsNotNone(w["ackedAt"])
+        # 账本痕迹：次数 / 累计分钟 / 最近一次时间
+        self.assertEqual(w["snoozeCount"], 1)
+        self.assertEqual(w["snoozeMinutes"], 30)
+        self.assertEqual(w["snoozeStep"], 30)
+        self.assertIsNotNone(w["snoozedAt"])
+        # 时刻表一字未动：其他日子由下次 plan 从时刻表重建
+        routine = json.loads((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"))
+        wake_def = next(x for x in routine["alarmWindows"] if x["id"] == "wake")
+        self.assertEqual((wake_def["start"], wake_def["end"]), ("07:00", "07:25"))
+
+    def test_next_day_occurrence_is_byte_identical_to_baseline(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        # 次日 plan：窗口回到时刻表基线，不带今天的平移痕迹
+        self.cli("plan", now="2026-11-11T06:00:00+08:00")
+        w = self.window("wake")
+        self.assertEqual(w["start"], "2026-11-11T07:00:00+08:00")
+        self.assertEqual(w["end"], "2026-11-11T07:25:00+08:00")
+        self.assertEqual(w["fireCount"], 0)
+        self.assertNotIn("snoozeMinutes", w)
+        self.assertNotIn("snoozeCount", w)
+
+    def test_snooze_is_idempotent_on_repeat(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 0, err)
+        before = self.window("wake")
+        rev_before = self.state()["rev"]
+
+        rc, out, err = self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:07:00+08:00")
+        self.assertEqual(rc, 0, "同一窗口 + 同一天 + 同一 snooze 值重复调用应成功")
+        self.assertEqual(out, "")
+        self.assertIn("未重复平移", err)
+        after = self.window("wake")
+        # 累计值 / 次数 / 步长 / 起止时刻全部不变，rev 不涨
+        self.assertEqual(after["snoozeMinutes"], before["snoozeMinutes"])
+        self.assertEqual(after["snoozeCount"], before["snoozeCount"])
+        self.assertEqual(after["snoozeStep"], before["snoozeStep"])
+        self.assertEqual(after["start"], before["start"])
+        self.assertEqual(after["end"], before["end"])
+        self.assertEqual(self.state()["rev"], rev_before)
+        # 不重复留痕：审计流 / history 各只有一条 snooze
+        snooze_audit = [e for e in self.audit_events() if e["action"] == "snooze"]
+        self.assertEqual(len(snooze_audit), 1)
+        self.assertEqual([k for k, _ in self.snooze_events()], ["snooze"])
+
+    def test_snoozed_slot_fires_at_new_time_once(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+
+        rc, out, err = self.cli("due", now="2026-11-10T07:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotEqual(out, "", "推迟到的新时刻必须重新投递")
+        w = self.window("wake")
+        self.assertEqual(w["fireCount"], 2, "新槽再响一次，旧投递证据保留")
+
+        rc, out2, _ = self.cli("due", now="2026-11-10T07:31:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out2, "", "同一新槽不得重复投递")
+
+    def test_old_slot_does_not_refire_after_snooze(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        fired_before = self.window("wake")["fireCount"]
+        # 拨回旧开火点 07:10：窗口已平移到 07:30–07:55，旧槽必须静默、不重复计数
+        rc, out, _ = self.cli("due", now="2026-11-10T07:10:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "", "旧时间点不得再次投递")
+        self.assertEqual(self.window("wake")["fireCount"], fired_before)
+
+    def test_cross_midnight_snooze_rejected(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T23:40:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "late", "--snooze", "30", now="2026-11-10T23:41:00+08:00")
+        self.assertEqual(rc, 3, err)
+        w = self.window("late")
+        self.assertEqual(w["state"], "ringing")
+        self.assertEqual(w["start"], "2026-11-10T23:40:00+08:00")
+        self.assertEqual(w["end"], "2026-11-10T23:55:00+08:00")
+        self.assertNotIn("snoozeMinutes", w)
+        self.assertFalse(any(e["action"] == "snooze" for e in self.audit_events()))
+
+    def test_non_positive_snooze_rejected(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, _, _ = self.cli("ack", "--window", "wake", "--snooze", "0", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 3)
+        rc, _, _ = self.cli("ack", "--window", "wake", "--snooze", "-5", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.window("wake")["state"], "pending")
+
+    def test_plain_ack_leaves_no_snooze_trace(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        rc, out, _ = self.cli("ack", "--window", "wake", "--text", "起了", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+        w = self.window("wake")
+        self.assertEqual(w["state"], "acked")
+        for key in ("snoozeCount", "snoozeMinutes", "snoozeStep", "snoozedAt"):
+            self.assertNotIn(key, w, f"不带 --snooze 的 ack 不得留下 {key}")
+        self.assertFalse(any(e["action"] == "snooze" for e in self.audit_events()))
+
+    def test_snooze_writes_audit_and_history_records(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli(
+            "ack", "--window", "wake", "--snooze", "30", "--text", "再躺会", now="2026-11-10T07:06:00+08:00"
+        )
+        events = self.audit_events()
+        snooze = [e for e in events if e["action"] == "snooze"]
+        self.assertEqual(len(snooze), 1)
+        rec = snooze[0]
+        self.assertEqual(rec["target"], "wake")
+        self.assertEqual(rec["old"]["window"]["start"], "2026-11-10T07:00:00+08:00")
+        self.assertEqual(rec["new"]["window"]["start"], "2026-11-10T07:30:00+08:00")
+        self.assertEqual(rec["reason"], "snooze 30 分钟")
+        hist = self.snooze_events()
+        self.assertEqual([k for k, _ in hist], ["snooze"])
+        self.assertIn("+30", hist[0][1])
+
+    def test_snooze_on_pending_window_keeps_fire_count_zero(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "wake", "--snooze", "10", now="2026-11-10T06:55:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertEqual(w["state"], "pending", "从未响过的窗口推迟后仍应等待新时刻")
+        self.assertEqual(w["start"], "2026-11-10T07:10:00+08:00")
+        self.assertEqual(w["end"], "2026-11-10T07:35:00+08:00")
+        self.assertEqual(w["fireCount"], 0)
+        self.assertIsNone(w["lastFiredAt"])
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_snoozed_state_still_matches_contract(self):
+        import jsonschema
+
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.cli("ack", "--window", "wake", "--snooze", "30", now="2026-11-10T07:06:00+08:00")
+        schema = json.loads((REPO / "contract" / "alarm-state.schema.json").read_text(encoding="utf-8"))
+        errs = list(
+            jsonschema.Draft202012Validator(
+                schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+            ).iter_errors(self.state())
+        )
+        self.assertEqual(errs, [], f"snooze 后的状态违反契约：{errs[:1]}")
+
+
 class TestAddWindow(RtcCase):
     """add-window：新增/更新周期窗口走命令，不再手改 routines.json。"""
 
@@ -2759,9 +2976,12 @@ class TestBrief(RtcCase):
         self.assertIn("本地 2 处 · git 已推送 · 最近无错误", out, out)
         self.assertIn("11-10 17:51", out, out)
         rc, out, err = self.cli("status", "--json")
+        self.assertEqual(rc, 0, err)
         data = json.loads(out)["backup"]
+        self.assertEqual(data["at"], "2026-11-10T17:51:38+08:00", out)
         self.assertEqual(data["written"], 2, out)
         self.assertTrue(data["git"], out)
+        self.assertEqual(data["errors"], [], out)
 
     def test_status_shows_backup_errors(self):
         """部分失败要写清哪一处、为什么，别只说「备份」两个字。"""
@@ -2777,6 +2997,13 @@ class TestBrief(RtcCase):
         rc, out, err = self.cli("status")
         self.assertEqual(rc, 0, err)
         self.assertIn("本地 1 处 · git 未推送 · 错误 1：E: 盘不可写", out, out)
+        rc, out, err = self.cli("status", "--json")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)["backup"]
+        self.assertEqual(data["at"], "2026-11-10T17:51:38+08:00", out)
+        self.assertEqual(data["written"], 1, out)
+        self.assertFalse(data["git"], out)
+        self.assertEqual(data["errors"], ["E: 盘不可写"], out)
 
     def test_manual_backup_records_itself(self):
         """手动 backup 也要记账：15:09 跑完，status 不能还报凌晨那次。
@@ -3546,6 +3773,177 @@ class TestHistoryDB(RtcCase):
         rc, out, _ = self.cli("history", "2026-11-16")
         self.assertEqual(rc, 0, out)
         self.assertIn("已确认", out)
+
+
+class TestQueryFilters(RtcCase):
+    """FR-2.3：history / schedule / stats 的 --q 关键词与 --kind 类型筛选。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+            },
+            {
+                "id": "milk",
+                "label": "买牛奶",
+                "start": "20:00",
+                "end": "20:15",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "oneOff": True,
+                "ackHints": ["好了"],
+            },
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-11-17T06:00:00+08:00")
+        self.cli("due", now="2026-11-17T07:00:00+08:00")
+        self.cli("ack", "--text", "起了", now="2026-11-17T07:01:00+08:00")
+
+    # ---- history
+
+    def test_history_q_hit_filters_results(self):
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "起床")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("起床", out)
+        self.assertNotIn("买牛奶", out)
+
+    def test_history_q_miss_is_empty_ok(self):
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "不存在的词")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("错误", err)
+        self.assertEqual(out.strip(), "2026-11-17 的执行结果（0 项）：")
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "不存在的词", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"date": "2026-11-17", "results": {}})
+
+    def test_history_kind_invalid_rejects_without_crash(self):
+        rc, _, err = self.cli("history", "2026-11-17", "--kind", "bogus")
+        self.assertEqual(rc, 4)
+        self.assertIn("fixed/oneoff/appointment", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_history_and_semantics(self):
+        rc, out, _ = self.cli("history", "2026-11-17", "--q", "起床", "--kind", "fixed", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(list(json.loads(out)["results"]), ["wake"])
+        rc, out, _ = self.cli("history", "2026-11-17", "--q", "起床", "--kind", "oneoff", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["results"], {})
+
+    def test_history_json_entry_shape_unchanged(self):
+        rc, out, err = self.cli("history", "2026-11-17", "--json")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(set(data), {"date", "results"})
+        entry = data["results"]["wake"]
+        self.assertEqual(set(entry), {"state", "fires", "ackedAt", "missedReason", "label"})
+
+    # ---- stats
+
+    def test_stats_q_and_kind(self):
+        rc, out, err = self.cli("stats", "--q", "起床", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"wake"})
+        rc, out, _ = self.cli("stats", "--kind", "fixed", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"wake"})
+        rc, out, _ = self.cli("stats", "--kind", "oneoff", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"milk"})
+
+    def test_stats_miss_is_empty_array_ok(self):
+        rc, out, err = self.cli("stats", "--q", "zzz", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), [])
+        self.assertNotIn("错误", err)
+
+    def test_stats_like_wildcards_are_literal(self):
+        for q in ("%", "_"):
+            rc, out, err = self.cli("stats", "--q", q, "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), [], f"查询 {q!r} 不应被当成通配符")
+
+    def test_history_filter_does_not_resurrect_snapshot_only_result(self):
+        path = self.ws / "state" / "schedule" / "2026-11-17.json"
+        snap = json.loads(path.read_text(encoding="utf-8"))
+        snap["windows"].append({"id": "ghost", "label": "幽灵"})
+        snap["results"]["ghost"] = {
+            "state": "acked",
+            "fires": 1,
+            "ackedAt": "2026-11-17T07:10:00+08:00",
+            "missedReason": None,
+            "label": "幽灵",
+        }
+        path.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+
+        rc, out, err = self.cli("history", "2026-11-17", "--q", "幽灵", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"date": "2026-11-17", "results": {}})
+
+    def test_stats_kind_invalid(self):
+        rc, _, err = self.cli("stats", "--kind", "nope")
+        self.assertEqual(rc, 4)
+        self.assertIn("fixed/oneoff/appointment", err)
+
+    # ---- schedule
+
+    def test_schedule_q_hit(self):
+        rc, out, err = self.cli("schedule", "2026-11-17", "--q", "起床")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("起床", out)
+        self.assertNotIn("买牛奶", out)
+
+    def test_schedule_kind_filters_windows(self):
+        rc, out, _ = self.cli("schedule", "2026-11-17", "--kind", "oneoff")
+        self.assertEqual(rc, 0)
+        self.assertIn("买牛奶", out)
+        self.assertNotIn("起床", out)
+        rc, out, _ = self.cli("schedule", "2026-11-17", "--kind", "fixed")
+        self.assertEqual(rc, 0)
+        self.assertIn("起床", out)
+        self.assertNotIn("买牛奶", out)
+
+    def test_schedule_kind_invalid(self):
+        rc, _, err = self.cli("schedule", "2026-11-17", "--kind", "nope")
+        self.assertEqual(rc, 4)
+        self.assertIn("fixed/oneoff/appointment", err)
+
+    def test_schedule_json_window_shape_unchanged(self):
+        rc, out, err = self.cli("schedule", "2026-11-17", "--kind", "oneoff", "--json")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(
+            set(data["windows"][0]),
+            {
+                "id",
+                "label",
+                "type",
+                "review",
+                "start",
+                "end",
+                "intervalMin",
+                "expectFires",
+                "oneOff",
+                "dueDate",
+                "ackHint",
+                "format",
+                "validFrom",
+                "validUntil",
+            },
+        )
+
+    def test_no_filter_keeps_full_output(self):
+        rc, out, err = self.cli("stats", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual({r["grp"] for r in json.loads(out)}, {"wake", "milk"})
 
 
 class TestStableIds(RtcCase):
@@ -5351,6 +5749,525 @@ class TestRecovery(RtcCase):
             routine, {"planDate": "坏日期"}, now, attempt, bootstrap=False, ledger_stale=True, errors=[]
         )
         self.assertEqual(bad.missed, [])
+
+
+class TestIntentGuard(RtcCase):
+    """#83：意图 vs 账本核对——取消意图的登记 / 幂等 / TTL。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "tea",
+                "label": "喝茶",
+                "start": "15:00",
+                "end": "15:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            }
+        ]
+        self.write_routine(r)
+        rtc.set_workspace(self.ws)
+
+    def intents(self) -> dict:
+        p = self.ws / "state" / "intents.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+    def _register(self, window: str, day: str, at: str) -> None:
+        rtc.register_cancel_intent(window, day, datetime.fromisoformat(at))
+
+    def test_register_writes_intent(self):
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        entries = self.intents()["intents"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["window"], "tea")
+        self.assertEqual(entries[0]["date"], "2026-11-13")
+        self.assertEqual(entries[0]["kind"], "cancel")
+        self.assertIsNotNone(entries[0].get("requestedAt"))
+
+    def test_register_idempotent_same_day(self):
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        first = self.intents()["intents"][0]["requestedAt"]
+        self._register("tea", "2026-11-13", "2026-11-13T08:05:00+08:00")
+        entries = self.intents()["intents"]
+        self.assertEqual(len(entries), 1, "同日重复登记只留一条")
+        self.assertEqual(entries[0]["requestedAt"], first, "重复登记不刷新请求时间")
+
+    def test_register_reregistered_next_day(self):
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        self._register("tea", "2026-11-14", "2026-11-14T08:00:00+08:00")
+        dates = sorted(i["date"] for i in self.intents()["intents"])
+        self.assertEqual(dates, ["2026-11-13", "2026-11-14"], "跨日同窗口另记一条")
+
+    def test_register_tolerates_corrupt_file(self):
+        (self.ws / "state" / "intents.json").write_text("{坏 json", encoding="utf-8")
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        entries = self.intents()["intents"]
+        self.assertEqual(len(entries), 1, "坏文件清空后重记一条，不崩")
+
+    def test_due_skips_window_with_unlanded_intent(self):
+        """未落地意图 → due 不响（rc=0、零提醒正文），只投一条人工确认告警。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        rc, out, _ = self.cli("due", now="2026-11-13T15:00:00+08:00")
+        self.assertEqual(rc, 0)
+        body = "\n".join(x for x in out.splitlines() if not x.startswith("⚠️"))
+        self.assertEqual(body.strip(), "", "未落地意图的窗口本次不响（零提醒正文）")
+        self.assertIn("取消没生效", out, "必须投一条人工确认告警")
+        w = self.window("tea")
+        self.assertEqual(w["state"], "pending", "核对不改账本")
+        self.assertEqual(int(w["fireCount"]), 0, "被跳过的窗口不递增 fireCount")
+
+    def test_due_stuck_alert_throttled_same_day(self):
+        """节流计数断言：同一窗口连续多次 due，告警只出现一次。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        alerts: list[str] = []
+        for tick in ("15:00", "15:05", "15:10"):
+            rc, out, _ = self.cli("due", now=f"2026-11-13T{tick}:00+08:00")
+            self.assertEqual(rc, 0)
+            alerts += [line for line in out.splitlines() if "取消没生效" in line]
+        self.assertEqual(len(alerts), 1, "同一窗口同一天告警只投一次")
+
+    def test_stale_intent_does_not_suppress_next_day(self):
+        """TTL：昨天的意图今天自动失效，窗口照常响（时间注入，不 sleep）。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self._register("tea", "2026-11-12", "2026-11-12T08:00:00+08:00")
+        self.assertEqual(rtc.load_cancel_intents("2026-11-13"), [], "读侧按当天 TTL 过滤")
+        rc, out, _ = self.cli("due", now="2026-11-13T15:00:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("喝茶", out, "跨日意图已失效，窗口照常响")
+
+    def test_intent_on_final_state_is_not_pending(self):
+        """终态窗口不再响，对应意图不算未落地。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        state = self.state()
+        for w in state["windows"]:
+            if w["id"] == "tea":
+                w["state"] = "acked"
+        (self.ws / "state" / "alarms.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        self.assertEqual(rtc.pending_cancel_intents(self.state(), "2026-11-13"), [])
+
+    def test_load_intents_filters_kind_and_window(self):
+        (self.ws / "state" / "intents.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-11-13",
+                    "intents": [
+                        {"window": "tea", "date": "2026-11-13", "kind": "ack", "requestedAt": "x"},
+                        {"date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                        {"window": "tea", "date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual([i["window"] for i in rtc.load_cancel_intents("2026-11-13")], ["tea"])
+
+    def test_load_intents_rejects_non_string_window(self):
+        (self.ws / "state" / "intents.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-11-13",
+                    "intents": [
+                        {"window": ["tea"], "date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                        {"window": {"id": "tea"}, "date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                        {"window": "tea", "date": "2026-11-13", "kind": "cancel", "requestedAt": "x"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual([i["window"] for i in rtc.load_cancel_intents("2026-11-13")], ["tea"])
+        self.assertEqual(
+            [i["window"] for i in rtc.pending_cancel_intents({"windows": []}, "2026-11-13")],
+            ["tea"],
+            "坏 window 类型被丢弃，合法条目仍参与核对",
+        )
+
+    def test_concurrent_register_does_not_lose_intents(self):
+        """两个进程同时读到空文件再追加，不能后写的覆盖先写的。"""
+        import time
+
+        go = self.ws / "go"
+        child = f"""
+import sys, time
+sys.path.insert(0, r'{REPO / "code"}')
+import rtc
+from pathlib import Path
+rtc.set_workspace(Path(r'{self.ws}'))
+orig = rtc._read_intents_raw
+def slow_read():
+    while not Path(r'{go}').exists():
+        time.sleep(0.005)
+    data = orig()
+    time.sleep(0.10)
+    return data
+rtc._read_intents_raw = slow_read
+rtc.register_cancel_intent(
+    WINDOW,
+    '2026-11-13',
+    __import__('datetime').datetime.fromisoformat('2026-11-13T08:00:00+08:00'),
+)
+"""
+        procs = []
+        for i in range(6):
+            code = child.replace("WINDOW", repr(f"w{i}"))
+            procs.append(subprocess.Popen([sys.executable, "-c", code], cwd=str(REPO)))
+        time.sleep(0.35)
+        go.write_text("", encoding="utf-8")
+        for p in procs:
+            self.assertEqual(p.wait(timeout=20), 0, "子进程登记意图失败")
+        self.assertEqual(
+            sorted(i["window"] for i in self.intents()["intents"]),
+            [f"w{i}" for i in range(6)],
+            "并发登记不应丢条目",
+        )
+
+    def test_pending_intent_window_missing_from_ledger(self):
+        self._register("ghost", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        stuck = rtc.pending_cancel_intents({"windows": []}, "2026-11-13")
+        self.assertEqual([i["window"] for i in stuck], ["ghost"], "账本里没这个窗口也算未落地")
+
+    def test_clear_intent_noop_when_empty_or_no_match(self):
+        rtc.clear_cancel_intent("tea", "2026-11-13")  # 文件不存在 → 直接返回
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        rtc.clear_cancel_intent("other", "2026-11-13")  # 没有可删的 → 不落盘
+        self.assertEqual(len(self.intents()["intents"]), 1)
+
+    def test_register_and_clear_tolerate_write_oserror(self):
+        orig = rtc.atomic_write
+
+        def oserror_write(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.intents_path():
+                raise OSError("injected: disk full")
+            return orig(path, data, expected_rev, expected_digest)
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rtc.atomic_write = oserror_write
+            rtc.register_cancel_intent(
+                "tea", "2026-11-13", datetime.fromisoformat("2026-11-13T08:00:00+08:00")
+            )
+            rtc.atomic_write = orig
+            rtc.register_cancel_intent(
+                "tea", "2026-11-13", datetime.fromisoformat("2026-11-13T08:00:00+08:00")
+            )
+            rtc.atomic_write = oserror_write
+            rtc.clear_cancel_intent("tea", "2026-11-13")
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        self.assertIn("意图", err.getvalue())
+
+    def test_status_lists_unlanded_intent(self):
+        self.cli("plan")
+        # 当天以时刻表时区的账本日期为准（runner 时区可能与时刻表不同，
+        # 不能用宿主机 date.today()，否则跨时区夜里会错位）。
+        today = self.state()["planDate"]
+        self._register("tea", today, f"{today}T08:00:00+08:00")
+        rc, out, _ = self.cli("status")
+        self.assertEqual(rc, 0)
+        self.assertIn("未落地的意图：1", out)
+        self.assertIn("tea", out)
+        data = json.loads(self.cli("status", "--json")[1])
+        self.assertEqual(data["pending_intent_ids"], ["tea"])
+
+    def test_status_clean_has_no_intent_line(self):
+        self.cli("plan")
+        _, out, _ = self.cli("status")
+        self.assertNotIn("未落地的意图", out)
+        data = json.loads(self.cli("status", "--json")[1])
+        self.assertEqual(data["pending_intent_ids"], [])
+
+    def test_cancel_unknown_window_leaves_no_intent(self):
+        rc, _, _ = self.cli("cancel", "--window", "nope", now="2026-11-13T08:00:00+08:00")
+        self.assertEqual(rc, 4)
+        self.assertFalse((self.ws / "state" / "intents.json").exists(), "无匹配窗口不落意图")
+
+    def test_cancel_success_clears_intent(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self.cli("cancel", "--window", "tea", now="2026-11-13T08:00:00+08:00")
+        self.assertEqual(self.intents()["intents"], [], "账本落地取消后意图应清掉")
+
+    def test_cancel_conflict_keeps_intent(self):
+        """状态写冲突（rc=2）时意图必须保留——这正是 #83 要留下的证据。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        orig = rtc.atomic_write
+
+        def conflict_write(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                raise rtc.Conflict("injected: state changed concurrently")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = conflict_write
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_cancel(argparse.Namespace(window="tea", date=None, now="2026-11-13T08:00:00+08:00"))
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "", "cancel 的 stdout 必须为空")
+        self.assertEqual(len(self.intents()["intents"]), 1, "冲突回滚时意图不能丢")
+
+    def test_cancel_not_planned_keeps_intent(self):
+        """账本里压根没这个窗口（plan 没跑 / 没排上）→ 意图保留，留给 due 核对。"""
+        rc, _, _ = self.cli("cancel", "--window", "tea", now="2026-11-13T08:00:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.intents()["intents"]), 1, "未落地的 cancel 必须留痕")
+
+
+class TestPreRemind(RtcCase):
+    """FR-4.2 提前提醒：到 preRemind 时点响一次，不占普通到点次数。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "wake",
+                "label": "起床",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["起了"],
+                "preRemind": "30m",
+            }
+        ]
+        self.write_routine(r)
+
+    def audit(self) -> list[dict]:
+        p = self.ws / "state" / "audit.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_pre_remind_fires_once_then_normal_fire(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+
+        rc, out, err = self.cli("due", now="2026-11-10T06:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("提前提醒", out)
+        self.assertIn("30 分钟", out)
+        w = self.window("wake")
+        self.assertTrue(w["preRemindFiredAt"], "提前提醒标记要落账")
+        self.assertEqual(w["fireCount"], 0, "提前提醒不占普通到点次数")
+
+        rc, out, _ = self.cli("due", now="2026-11-10T06:35:00+08:00")
+        self.assertEqual(out, "", "同一提前点只响一次")
+
+        rc, out, err = self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("提前提醒", out, "到点提醒不能再挂提前提醒的后缀")
+        self.assertEqual(self.window("wake")["fireCount"], 1)
+
+        actions = [a["action"] for a in self.audit()]
+        self.assertEqual(actions.count("due-pre-remind"), 1)
+        self.assertEqual(actions.count("due-fire"), 1)
+        kinds = [
+            r[0]
+            for r in sqlite3.connect(self.ws / "state" / "history.db").execute(
+                "SELECT kind FROM events WHERE kind='pre-remind'"
+            )
+        ]
+        self.assertEqual(len(kinds), 1, "history 里 kind 要能区别提前提醒")
+
+    def test_ack_same_day_suppresses_pre_remind(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "wake", "--text", "起了", now="2026-11-10T06:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+
+        rc, out, _ = self.cli("due", now="2026-11-10T06:30:00+08:00")
+        self.assertEqual(out, "", "已确认的窗口当天不再补提前提醒")
+        self.assertEqual(self.window("wake")["state"], "acked")
+        self.assertEqual([a for a in self.audit() if a["action"] == "due-pre-remind"], [])
+
+    def test_pre_remind_does_not_fire_after_start(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("提前提醒", out, "过了 start 就不再补发提前提醒")
+
+
+class TestDdlLadder(RtcCase):
+    """FR-1.5 截止阶梯：24h/12h 各响一次，跨日不补响，重复 due 不重复投递。"""
+
+    def setUp(self):
+        super().setUp()
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "draft",
+                "label": "写报告",
+                "start": "20:00",
+                "end": "20:15",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "ackHints": ["好了"],
+                "dueDate": "2026-12-02",
+                "validFrom": "2026-11-30",
+                "validUntil": "2026-12-02",
+                "ddlLadder": ["24h", "12h"],
+            }
+        ]
+        self.write_routine(r)
+
+    def audit(self) -> list[dict]:
+        p = self.ws / "state" / "audit.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_non_overlapping_36h_ladder_does_not_consume_regular_slot(self):
+        # 截止 12-02 20:00 的 36h 点 = 12-01 08:00，与当天 20:00 常规槽不重叠。
+        r = json.loads((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"))
+        r["alarmWindows"][0]["ddlLadder"] = ["36h"]
+        (self.ws / "rules" / "routines.json").write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+
+        self.cli("plan", now="2026-12-01T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-12-01T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("截止前 36h", out)
+        self.assertEqual(self.window("draft")["fireCount"], 0, "非重叠阶梯不能提前吃掉常规槽")
+
+        rc, out, err = self.cli("due", now="2026-12-01T20:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotEqual(out, "", "20:00 常规槽必须照常响")
+        self.assertEqual(self.window("draft")["fireCount"], 1)
+        self.assertEqual([a["action"] for a in self.audit()].count("due-fire"), 1)
+
+    def test_ladder_two_points_once_each_cross_day(self):
+        # 截止日 2026-12-02 20:00；24h 点 = 12-01 20:00，12h 点 = 12-02 08:00。
+        self.cli("plan", now="2026-12-01T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-12-01T20:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("截止前 24h", out)
+
+        for hhmm in ("20:05", "20:10"):
+            rc, out, _ = self.cli("due", now=f"2026-12-01T{hhmm}:00+08:00")
+            self.assertEqual(out, "", f"{hhmm} 不该再投 24h 阶梯")
+
+        self.cli("plan", now="2026-12-02T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-12-02T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("截止前 12h", out)
+        rc, out, _ = self.cli("due", now="2026-12-02T08:05:00+08:00")
+        self.assertEqual(out, "", "12h 阶梯只响一次")
+
+        rc, out, err = self.cli("due", now="2026-12-02T20:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("最后一天", out, "阶梯不含到点本身，截止日晚到点照常")
+
+        ladder = [a for a in self.audit() if a["action"] == "due-ladder"]
+        self.assertEqual(len(ladder), 2, "每个阶梯点恰好一条投递记录")
+        self.assertEqual(sorted(a["reason"] for a in ladder), ["12h", "24h"])
+        self.assertEqual([a["action"] for a in self.audit()].count("due-fire"), 1)
+        con = sqlite3.connect(self.ws / "state" / "history.db")
+        kinds = [r[0] for r in con.execute("SELECT kind FROM events WHERE kind='ladder'")]
+        self.assertEqual(len(kinds), 2, "history 里阶梯事件要可区分")
+
+    def test_stale_ladder_point_not_refired_next_day(self):
+        self.cli("plan", now="2026-12-01T06:00:00+08:00")
+        self.cli("due", now="2026-12-01T20:00:00+08:00")
+        self.cli("plan", now="2026-12-02T06:00:00+08:00")
+        rc, out, _ = self.cli("due", now="2026-12-02T07:00:00+08:00")
+        self.assertNotIn("截止前", out, "昨天的 24h 点不在今天补响")
+
+    def test_ladder_requires_due_date(self):
+        r = base_routine()
+        r["alarmWindows"][0]["ddlLadder"] = ["24h", "12h"]
+        self.write_routine(r)
+        rc, _, err = self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self.assertEqual(rc, 3, err)
+
+
+class TestPolicyValidation(RtcCase):
+    """提前量 / 阶梯时长的形状校验。"""
+
+    def _plan(self, window: dict) -> tuple[int, str]:
+        r = base_routine()
+        r["alarmWindows"] = [window]
+        self.write_routine(r)
+        rc, _, err = self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        return rc, err
+
+    def test_bad_pre_remind_shape_rejected(self):
+        rc, err = self._plan(
+            {
+                "id": "w",
+                "label": "x",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "preRemind": "30",
+            }
+        )
+        self.assertEqual(rc, 3, err)
+
+    def test_day_unit_rejected(self):
+        rc, err = self._plan(
+            {
+                "id": "w",
+                "label": "x",
+                "start": "07:00",
+                "end": "07:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "preRemind": "1d",
+            }
+        )
+        self.assertEqual(rc, 3, err)
+
+    def test_duplicate_ladder_labels_rejected(self):
+        rc, err = self._plan(
+            {
+                "id": "w",
+                "label": "x",
+                "start": "20:00",
+                "end": "20:15",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "dueDate": "2026-12-02",
+                "ddlLadder": ["12h", "12h"],
+            }
+        )
+        self.assertEqual(rc, 3, err)
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_schema_accepts_policy_fields(self):
+        import jsonschema
+
+        schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+        good = base_routine()
+        good["alarmWindows"][0].update({"preRemind": "1h"})
+        errs = list(jsonschema.Draft202012Validator(schema).iter_errors(good))
+        self.assertEqual(errs, [], f"合法 preRemind 不该被拒：{errs[:1]}")
+
+
+class TestOldConfigUnchanged(RtcCase):
+    """旧配置（不含新字段）：账本形状与输出都不允许变。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine())
+
+    def test_state_has_no_policy_keys(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        w = self.window("wake")
+        for key in ("preRemind", "ddlLadder", "preRemindFiredAt", "ladderFired"):
+            self.assertNotIn(key, w, f"旧配置窗口不该出现 {key}")
+
+    def test_normal_output_has_no_policy_suffix(self):
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-11-10T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("提前提醒", out)
+        self.assertNotIn("截止前", out)
 
 
 if __name__ == "__main__":
