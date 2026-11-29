@@ -89,6 +89,7 @@
 │   state/audit.jsonl     只追加审计流（事件溯源，不可变）  │
 │   state/schedule/*.json 每日快照（代码写，人读的派生副本）│
 │   state/metrics.db      统计索引（旁路，可缺失）          │
+│   state/events.json     L2 事件影子账本（P1 派生；P2 起 .ics 为准）│
 │   state/intents.json    取消意图旁路（意图 vs 账本核对）  │
 │   tasks.md / errors.md  人的东西                          │
 └─────────────────────────────────────────────────────────┘
@@ -170,6 +171,7 @@ cron（no-agent）
 | 次日预排账本    | `state/alarms.next.json`         | `plan` 06:00 写，跨日 `due` 激活 | 临时槽位，激活后删除      |
 | 某天到底怎么排的  | `state/schedule/YYYY-MM-DD.json` | `plan` 写一次，永久               | 权威存档（不可再算出来）   |
 | 统计查询      | `state/metrics.db`               | `metrics sync`              | **派生索引，可删可重建** |
+| L2 事件影子账本 | `state/events.json`              | `rtc_migrate.py`（离线投影） | **派生影子副本**；P1 旧 JSON 仍是真相，P2 起 `.ics` 为准、本文件转缓存 |
 | 未落地的取消意图 | `state/intents.json`             | `cancel` 登记 / `due` 核对 / 落地后清理 | **旁路对账记录，可缺失重建** |
 | 变更追溯/回放   | `state/audit.jsonl`              | 各写操作成功后追加一条          | **只追加事件流，不是真相源** |
 | 给模型看的今日行程 | `AGENTS.md` 的受控区块                | `plan` / `due` / `ack` 自动刷新 | **派生视图，可随时删**  |
