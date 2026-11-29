@@ -30,7 +30,7 @@ import tempfile
 import time as _time
 from collections.abc import Iterator
 from copy import deepcopy
-from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -40,6 +40,7 @@ import rtc_audit as audit
 import rtc_brief as brief
 import rtc_history as hist
 import rtc_metrics as metrics
+import rtc_occurrence as occurrence
 import rtc_recovery as recovery
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -1830,6 +1831,47 @@ def _carry_windows_from_previous(
     return windows
 
 
+def _drop_duplicate_event_windows(
+    old_windows: list[dict[str, Any]],
+    event_windows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """剔除与旧 routine 窗口同源重复的事件 occurrence。
+
+    迁移期旧 ``routines.json`` 窗口与投影事件账本并存，同一事项两边各排一条会被
+    响两次。去重键 =（旧 id / 别名, 归一化起点时刻）：事件窗口的 ``label``
+    （= 事件 ``aliases[0]``）命中旧窗口 ``id`` / ``label``，且起点是同一**绝对时刻**，
+    就认定是同一件事——保留旧窗口，丢弃事件 occurrence。身份对不上或墙钟相同但
+    时区偏移不同的两条窗口都不去重。
+    """
+
+    def _instant(value: Any) -> datetime | None:
+        try:
+            dt = datetime.fromisoformat(str(value or ""))
+        except ValueError:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    old_index: list[tuple[str, str, datetime | None]] = []
+    for w in old_windows:
+        start = str(w.get("start") or "")
+        old_index.append((str(w.get("id") or ""), str(w.get("label") or ""), _instant(start)))
+
+    kept: list[dict[str, Any]] = []
+    for w in event_windows:
+        ident = {str(w.get("id") or ""), str(w.get("label") or "")}
+        event_start = _instant(w.get("start"))
+        duplicate = any(
+            (oid in ident or olabel in ident)
+            and ostart is not None
+            and event_start is not None
+            and ostart == event_start
+            for oid, olabel, ostart in old_index
+        )
+        if not duplicate:
+            kept.append(w)
+    return kept
+
+
 def _build_prebuilt_state(
     routine: dict[str, Any],
     target: date,
@@ -1841,6 +1883,10 @@ def _build_prebuilt_state(
     kind = plan_kind(target, routine)
     errors: list[str] = []
     fresh = [] if day_disabled(routine, kind) else build_windows(routine, target, kind, now, errors=errors)
+    event_windows = occurrence.occurrence_windows(
+        WORKSPACE, now.tzinfo or resolve_tz(routine), target, now, errors=errors
+    )
+    fresh += _drop_duplicate_event_windows(fresh, event_windows)
     windows = _carry_windows_from_previous(old, fresh)
     state = {
         "version": 1,
@@ -2027,6 +2073,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         if day_disabled(routine, kind)
         else build_windows(routine, now.date(), kind, now, errors=plan_errors)
     )
+    event_windows = occurrence.occurrence_windows(WORKSPACE, tz, now.date(), now, errors=plan_errors)
+    event_windows = _drop_duplicate_event_windows(fresh, event_windows)
+    fresh += event_windows
 
     if old and old.get("planDate") == today:
         windows = carry_forward(old, fresh)
@@ -2100,7 +2149,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         for w in routine.get("alarmWindows") or []
         if not w.get("oneOff") and not str(w.get("id") or "").startswith("once-")
     )
-    if recurring == 0:
+    if recurring == 0 and not event_windows:
         print(
             "plan: 时刻表里只有一次性提醒，没有日常窗口——今天不会有日常提醒；改时刻表见 rules/routines.md",
             file=sys.stderr,
