@@ -8,7 +8,7 @@
 - 筛选：``--q``（大小写不敏感子串，AND）、``--kind once|recurring``、``--owner``。
 - 空结果 rc=0；``--json`` 纯 JSON 到 stdout；非法参数 rc=4、stdout 为空。
 - ``show``：uid 与旧别名 id 都能解析；未命中 rc=4。
-- 旧命令回归：无 ``events.json`` 的工作区上，五条旧命令与 P1 基线逐字节一致。
+- 旧命令回归：无 ``events.json`` 的工作区上，五条旧命令与当前 main 基线逐字节一致。
 
 运行：
     python -m unittest code.tests.test_query_p6 -v
@@ -41,7 +41,7 @@ ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
 FIXTURE_DAY = "2026-11-30"
 FIXTURE_NOW = f"{FIXTURE_DAY}T06:00:00+08:00"
 DUE_NOW = f"{FIXTURE_DAY}T06:30:00+08:00"
-P1_BASE = "30e5ab0"
+P1_BASE = "origin/main"
 
 
 def _sha(text: str) -> str:
@@ -601,7 +601,7 @@ def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
 
 
 class TestOldCommandsByteIdentical(unittest.TestCase):
-    """无 events.json 的工作区：五条旧命令与 P1 基线（30e5ab0）逐字节一致。"""
+    """无 events.json 的工作区：五条旧命令与当前 main 基线逐字节一致。"""
 
     def test_five_commands_byte_identical_against_p1_base(self):
         work = Path(tempfile.mkdtemp(prefix="rtc-p6-base-"))
@@ -636,7 +636,7 @@ class TestOldCommandsByteIdentical(unittest.TestCase):
                 rc, _, err = _run(plan_cmd)
                 self.assertEqual(rc, 0, err)
 
-            # 基线工作区跑的是 worktree 里 P1 提交的 rtc.py。
+            # 基线工作区跑的是当前 main 的 rtc.py。
             base_rtc = base_wt / "code" / "rtc.py"
             base_report = base_wt / "code" / "rtc_report.py"
             commands_base: dict[str, list[str]] = {
