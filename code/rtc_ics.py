@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -40,6 +41,16 @@ import rtc_core as core  # noqa: E402
 
 class IcsError(ValueError):
     """日历流结构不完整或缺少必填字段；调用方必须保留旧索引并显式报错。"""
+
+
+class IcsConflict(Exception):
+    """写入时的日历快照已过期：另一个写入者抢先改了同一年份文件。
+
+    与 ``rtc_core.Conflict`` 同口径（写冲突，放弃本次写入），但独立定义以免
+    ``rtc_core → rtc_query → rtc_ics → rtc_core`` 的循环导入在模块加载期
+    取不到 core.Conflict。它不是 IcsError（日历内容本身没问题），
+    更不能被当成成功写入；调用方要么重读重试，要么显式报错。
+    """
 
 
 def ics_escape(text: str) -> str:
@@ -726,11 +737,26 @@ def _year_of(iso: str) -> int:
     return datetime.fromisoformat(iso).year
 
 
-def write_events(workspace: Path, events: list[dict[str, Any]]) -> list[Path]:
+# 文件名 -> 内容摘要；None 表示「当时该文件不存在」。
+CalendarSnapshot = dict[str, str | None]
+
+
+def write_events(
+    workspace: Path,
+    events: list[dict[str, Any]],
+    *,
+    expected_snapshot: CalendarSnapshot | None = None,
+) -> list[Path]:
     """按 DTSTART 年份分组落盘；跨年事件在结束年份文件里留一段交叉引用。
 
     旧文件不删：本函数只写 ``calendar/`` 目录下的年份文件；写入走临时文件 +
     ``os.replace`` 原子改名。返回本次写出的文件路径列表。
+
+    ``expected_snapshot`` 是调用方读取事件那刻抓到的日历摘要（见
+    ``load_all_events_with_snapshot``）。给定后，任一本次要写的年份文件在磁盘上
+    的摘要与快照不符就抛 ``IcsConflict``，且**一个文件都不写**；调用方必须重读
+    后重试，不能把旧快照再写一遍。不给时保持旧行为（整年覆盖写），老调用方与
+    CLI 不受影响。
     """
     by_year: dict[int, list[dict[str, Any]]] = {}
     cross: dict[int, list[dict[str, Any]]] = {}
@@ -745,24 +771,46 @@ def write_events(workspace: Path, events: list[dict[str, Any]]) -> list[Path]:
     cal_dir = calendar_dir(workspace)
     cal_dir.mkdir(parents=True, exist_ok=True)
 
-    years = set(by_year) | set(cross)
-    for year in sorted(years):
-        merged = list(by_year.get(year, []))
-        merged.extend(cross.get(year, []))
-        path = ics_path(workspace, year)
-        payload = render_calendar(merged, year=year)
-        fd, tmp = tempfile.mkstemp(dir=str(cal_dir), prefix=f".{year:04d}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
-        written.append(path)
+    years = sorted(set(by_year) | set(cross))
+    paths = [ics_path(workspace, year) for year in years]
+    # 所有目标年份按文件名排序持有 sidecar 写锁：check 与 replace 在同一把锁内，
+    # 多文件写入也固定顺序加锁，避免两个写入者交叉持锁。
+    with contextlib.ExitStack() as stack:
+        for path in paths:
+            stack.enter_context(core._exclusive_file_lock(path))
+
+        if expected_snapshot is not None:
+            for path in paths:
+                current = core.file_digest(path)
+                expected = expected_snapshot.get(path.name)
+                if current != expected:
+                    raise IcsConflict(
+                        f"{path.name} 在读取之后被改动过：期望摘要 {expected or '无文件'}，"
+                        f"实际 {current or '无文件'}；请重读后重试"
+                    )
+
+        for year, path in zip(years, paths):
+            merged = list(by_year.get(year, []))
+            merged.extend(cross.get(year, []))
+            payload = render_calendar(merged, year=year)
+            fd, tmp = tempfile.mkstemp(dir=str(cal_dir), prefix=f".{year:04d}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                # 临门再验：把 check 与 replace 的窗口缩到一次原子系统调用。
+                if expected_snapshot is not None:
+                    current = core.file_digest(path)
+                    expected = expected_snapshot.get(path.name)
+                    if current != expected:
+                        raise IcsConflict(f"{path.name} 在写入期间被改动过；请重读后重试")
+                os.replace(tmp, path)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
+            written.append(path)
     return written
 
 
@@ -786,6 +834,41 @@ def load_all_events(workspace: Path) -> list[dict[str, Any]]:
                 continue
             merged[uid] = ev
     return list(merged.values())
+
+
+def calendar_snapshot(workspace: Path) -> CalendarSnapshot:
+    """抓一份 ``calendar/*.ics`` 内容摘要：文件名 → sha256，缺失文件记 None。
+
+    单独调用只能保证这次摘要是完整的；要和事件列表配成 CAS 基线，请用
+    ``load_all_events_with_snapshot``——先读事件后补摘要之间若有别的写入者
+    插进来，旧事件列表就会拿着对方的新摘要写出去。
+    """
+    cal_dir = calendar_dir(workspace)
+    if not cal_dir.exists():
+        return {}
+    return {p.name: core.file_digest(p) for p in sorted(cal_dir.glob("*.ics"))}
+
+
+def load_all_events_with_snapshot(workspace: Path) -> tuple[list[dict[str, Any]], CalendarSnapshot]:
+    """在同一次锁定的读取里返回全部事件与对应摘要，供 CAS 回写。
+
+    「读全部事件 → 修改 → 写回」的调用方应当用这里的两个值：
+
+        events, snapshot = load_all_events_with_snapshot(ws)
+        # ... 修改 events ...
+        write_events(ws, events, expected_snapshot=snapshot)  # 冲突时重读重试
+
+    只锁本次实际存在的年份文件；于是两次读取之间不会有合规写入者插队，
+    CAS 也不会把对方的新版本当成自己的基线。
+    """
+    cal_dir = calendar_dir(workspace)
+    paths = sorted(cal_dir.glob("*.ics")) if cal_dir.exists() else []
+    with contextlib.ExitStack() as stack:
+        for path in paths:
+            stack.enter_context(core._exclusive_file_lock(path))
+        snapshot: CalendarSnapshot = {p.name: core.file_digest(p) for p in paths}
+        events = load_all_events(workspace)
+    return events, snapshot
 
 
 if __name__ == "__main__":
