@@ -21,6 +21,14 @@
 无回执绝不冒充送达。三态在 `ChannelResult.status` 里保留，便于调用方区分
 「宿主收下了但没确认」和「根本没发出去」。
 
+回执写盘隔离
+------------
+落账（`record_delivery`）是文件系统 IO，可能抛 `OSError`。它与通道派发互相
+独立：写盘失败只影响本路「是否记账」，绝不中断后续通道。此时三态 `status`
+仍按投递证据判定（例如宿主接受但无回执仍是 `sent`，不冒充 `delivered`），
+另由 `ChannelResult.ledger_written=False` + `ledger_write_error` 显式标记
+「已发出但未记账」，调用方不会把没写成的账误当成记账成功。
+
 配置驱动
 --------
 `GatewayConfig` 默认值全关：`channels=[]`、`failure_channel=None`、
@@ -180,7 +188,7 @@ DEFAULT_ADAPTERS: dict[str, Adapter] = {
 
 @dataclass(frozen=True)
 class ChannelResult:
-    """一路的结果：三态 + 是否发出 + 落账口径。"""
+    """一路的结果：三态 + 是否发出 + 落账口径 + 回执是否真的写成。"""
 
     channel: str
     role: str
@@ -191,6 +199,8 @@ class ChannelResult:
     detail: str
     ledger_result: str
     ledger_error: str | None
+    ledger_written: bool = True
+    ledger_write_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +279,16 @@ def _send_one(
         ledger_result = "fail"
         ledger_error = NO_RECEIPT
 
-    rtc_core.record_delivery(window, channel, ledger_result, ledger_error, at)
+    # 回执写盘是文件 IO，可能抛 OSError。它必须与通道派发隔离：写失败不能
+    # 中断这一路的结果返回，更不能挡住后续 channel。写成与没写成要显式区分，
+    # 不能让没落账的结果被当成记账成功。
+    ledger_written = True
+    ledger_write_error: str | None = None
+    try:
+        rtc_core.record_delivery(window, channel, ledger_result, ledger_error, at)
+    except Exception as exc:  # noqa: BLE001 - 记账失败不能拖垮本路与后续渠道
+        ledger_written = False
+        ledger_write_error = f"{type(exc).__name__}: {exc}"
     return ChannelResult(
         channel=channel,
         role=role,
@@ -280,6 +299,8 @@ def _send_one(
         detail=detail,
         ledger_result=ledger_result,
         ledger_error=ledger_error,
+        ledger_written=ledger_written,
+        ledger_write_error=ledger_write_error,
     )
 
 

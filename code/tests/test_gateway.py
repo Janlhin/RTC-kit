@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
@@ -174,6 +175,63 @@ class TestGatewayDispatch(GatewayCase):
         )
         self.assertEqual(summary_off.results[0].status, gw.UNDELIVERED)
         self.assertEqual(summary_off.results[0].attempts, 1)
+
+
+class TestGatewayReceiptWriteIsolation(GatewayCase):
+    def test_receipt_write_failure_does_not_stop_other_channels(self):
+        """回执写盘抛 OSError：后续通道照发、结果显式标记未记账、不抛异常、不冒充送达。"""
+        attempted: list[str] = []
+
+        class RecordingAdapter:
+            def send(self, message, channel, config, at):
+                attempted.append(channel)
+                return gw.AdapterOutcome(accepted=True, detail="host accepted")
+
+        real_record = rtc_core.record_delivery
+
+        def record_raise_on_a(window, target, result, error, at):
+            if target == "a":
+                raise OSError("disk full")
+            return real_record(window, target, result, error, at)
+
+        cfg = gw.GatewayConfig(channels=["a", "b"], adapter_for={"a": "rec", "b": "rec"})
+        with patch.object(rtc_core, "record_delivery", side_effect=record_raise_on_a):
+            # (c) dispatch 正常返回，没有把 OSError 抛给调用方
+            summary = gw.dispatch(
+                "早报", "brief-morning", config=cfg, adapters={"rec": RecordingAdapter()}, at=AT
+            )
+
+        # (a) 两个通道都被尝试：写盘失败没有挡住 b
+        self.assertEqual(attempted, ["a", "b"])
+        self.assertEqual(len(summary.results), 2)
+
+        first = summary.results[0]
+        # (b) 第一路：宿主接受但无回执 → sent；回执没写成，显式标记
+        self.assertEqual(first.channel, "a")
+        self.assertEqual(first.status, gw.SENT)
+        self.assertTrue(first.accepted)
+        self.assertFalse(first.ledger_written)
+        self.assertIsNotNone(first.ledger_write_error)
+        self.assertIn("OSError", first.ledger_write_error)
+        self.assertIn("disk full", first.ledger_write_error)
+        # (d) 不谎称已送达：sent 不是 delivered，汇总里也没有 delivered
+        self.assertEqual(summary.delivered, ())
+        self.assertNotIn("a", summary.delivered)
+        self.assertNotEqual(first.ledger_result, "ok")
+        # 显式标记要能随序列化交给调用方，不能被吞掉
+        data = summary.to_dict()
+        self.assertFalse(data["results"][0]["ledger_written"])
+        self.assertIn("OSError", data["results"][0]["ledger_write_error"])
+
+        second = summary.results[1]
+        self.assertEqual(second.channel, "b")
+        self.assertTrue(second.ledger_written)
+        self.assertIsNone(second.ledger_write_error)
+
+        # a 没写成账，b 写成了；账里只有 b，且没有任何一条声称送达的 ok
+        rows = self.ledger()
+        self.assertEqual([r["target"] for r in rows], ["b"])
+        self.assertTrue(all(r["result"] == "fail" for r in rows))
 
 
 class TestGatewayConfig(GatewayCase):
