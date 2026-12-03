@@ -732,10 +732,18 @@ def cmd_now(args: argparse.Namespace) -> int:
     now = core.parse_iso(args.now, tz) if args.now else core.now_for(routine)
     day = now.date()
     kind = core.plan_kind(day, routine)
-    state = core.load_state()
+    # 账本坏掉也要能回答「现在几点」：时间不依赖业务文件可用性。
+    # 但要显式标注计划不可用，并原样保留损坏文件——绝不静默当成「今天没排计划」。
+    plan_available = True
+    try:
+        state = core.load_state()
+    except core.Validation as e:
+        state = None
+        plan_available = False
+        warnings.append(f"账本读不出来（{e}），计划状态不可用；文件已原样保留")
     plan_date = state.get("planDate") if state else None
     stale = bool(plan_date) and plan_date != day.isoformat()
-    nxt = None if stale else _next_pending(state, now, tz)
+    nxt = None if stale or not plan_available else _next_pending(state, now, tz)
     tz_key = getattr(tz, "key", None)
     tz_info = {
         "name": core.zone_label(routine),
@@ -751,6 +759,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         "timezone": tz_info,
         "workspace": str(core.WORKSPACE),
         "plan": {
+            "available": plan_available,
             "date": plan_date,
             "rev": state.get("rev") if state else None,
             "stale": stale,
@@ -766,7 +775,9 @@ def cmd_now(args: argparse.Namespace) -> int:
     print(f"时区  {tz_info['name']}（{tz_how}）")
     print(f"工作区  {core.WORKSPACE}")
     kind_cn = _KIND_CN.get(kind, kind)
-    if not state:
+    if not plan_available:
+        print(f"今天  {kind_cn} · 计划不可用（账本损坏，已从警告中说明；文件未改动）")
+    elif not state:
         print(f"今天  {kind_cn} · 今天还没排计划（先跑 plan，今天才可能有提醒）")
     elif stale:
         print(f"今天  {kind_cn} · ⚠ 账本是 {plan_date} 的、不是今天——今天不会响（先跑一次 plan）")

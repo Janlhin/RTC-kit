@@ -96,6 +96,23 @@ class TestNow(RtcCase):
         self.assertTrue(data["warnings"])
         self.assertEqual(data["timezone"]["name"], core.DEFAULT_TZ_NAME)
 
+    def test_corrupt_ledger_still_answers_time_with_plan_unavailable(self):
+        """账本坏了也要答时间：显式标 plan.available=false，且绝不篡改损坏文件。"""
+        self.write_routine(base_routine())
+        bad = '{oops'
+        ledger = self.ws / "state" / "alarms.json"
+        ledger.write_text(bad, encoding="utf-8")
+        rc, out, err = self.cli("now", "--json", now="2026-11-29T15:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["time"], "15:00:00")
+        self.assertFalse(data["plan"]["available"])
+        self.assertIsNone(data["plan"]["next"])
+        self.assertTrue(data["warnings"])
+        self.assertEqual(ledger.read_text(encoding="utf-8"), bad)
+        plain = self.now_out(at="2026-11-29T15:00:00+08:00")
+        self.assertIn("计划不可用", plain)
+
     def test_fixed_offset_routine_reports_fixed_kind(self):
         """旧配置只有 tzOffset：照实说「固定偏移」，不假装成 IANA。"""
         routine = base_routine()
