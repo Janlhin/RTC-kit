@@ -21,6 +21,7 @@
 | 故障记录与上报（简体中文） | 同上，中文版 | [incident-reporting.zh-CN.md](incident-reporting.zh-CN.md) |
 | 排查指南 | 故障排查、备份与恢复 | [troubleshooting.md](troubleshooting.md) |
 | 恢复流程 | 备份与还原步骤 | [RESTORE.md](RESTORE.md) |
+| 远端私有仓库同步 | GitHub / GitLab / HuggingFace 私有库的第三层备份：配置、token、dry-run、恢复 | [remote-sync.md](remote-sync.md) |
 
 ## 记录与实测
 

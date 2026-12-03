@@ -44,6 +44,7 @@ import rtc_metrics as metrics
 import rtc_occurrence as occurrence
 import rtc_query as query
 import rtc_recovery as recovery
+import rtc_remote_sync as remote_sync
 
 if hasattr(sys.stdout, "reconfigure"):
     # 标准库类型里 TextIO 没有 reconfigure；实际解释器上是 TextIOWrapper。
@@ -4662,6 +4663,13 @@ def main(argv: list[str] | None = None) -> int:
     sg.add_argument("--dir", help="本地镜像仓库目录，默认 ~/RTC-archive")
     sg.add_argument("--remote", help="远端地址：https / ssh / 本地裸库路径都可以")
     sg.set_defaults(func=archive.cmd_gitarchive)
+
+    # 远端私有仓库同步（GitHub / GitLab / HuggingFace）；判定时序一行不动。
+    sr = sub.add_parser("remote-sync", help="把档案同步到 GitHub/GitLab/HuggingFace 私有仓库")
+    sr.add_argument("--dry-run", action="store_true", help="只看会推什么，绝不 commit / push")
+    sr.add_argument("--provider", choices=sorted(remote_sync.PROVIDERS), help="只同步某一家")
+    sr.add_argument("--status", action="store_true", help="看上次同步结果（state/.remote-sync-last.json）")
+    sr.set_defaults(func=remote_sync.cmd_remote_sync)
 
     args = p.parse_args(argv)
     if args.workspace:

@@ -1,0 +1,449 @@
+"""远端私有仓库同步：GitHub / GitLab / HuggingFace。
+
+在本地 zip 备份与 ``rtc_archive.git_archive`` 之外，再把档案推进三家**私有**仓库。
+纪律：
+
+* 凭证只从环境变量读，绝不写进 ``rules/backup.json``，也不写进任何状态文件；
+  配置里若出现 ``token`` 字段会被忽略并告警（值不回显）。
+* 只用标准库 + git CLI（复用 ``rtc_archive._git``），不引第三方依赖。
+* 每个远端一套独立镜像目录、独立 commit、独立记账；一家失败不影响别家，
+  也不会让本地 zip 备份失败。
+* 成功静默、失败说话；``--dry-run`` 不碰 git、不写状态文件、绝不 push。
+
+与 ``rtc_core`` / ``rtc_archive`` 均为模块级互相 import，但只在**调用时**取属性，
+沿袭项目既有的循环导入写法（见 rtc_archive.py 顶部）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import rtc_archive as archive
+import rtc_core as core
+
+BACKUP_CFG = "rules/backup.json"
+STATE_FILE = "state/.remote-sync-last.json"
+DEFAULT_BRANCH = "main"
+DEFAULT_PATH = "archive"
+DEFAULT_MIRROR_NAME = "state/remote-mirror"
+
+# 每家的默认 host / token 环境变量名 / HTTPS 用户名。
+# 用户名是各家约定的「token 占位账号」：GitHub 用 x-access-token，
+# GitLab 项目/OAuth token 用 oauth2，HuggingFace 用 user。
+PROVIDERS: dict[str, dict[str, str]] = {
+    "github": {"host": "github.com", "env": "GITHUB_TOKEN", "user": "x-access-token"},
+    "gitlab": {"host": "gitlab.com", "env": "GITLAB_TOKEN", "user": "oauth2"},
+    "huggingface": {"host": "huggingface.co", "env": "HF_TOKEN", "user": "user"},
+}
+
+_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TRUE = {"true", "1", "yes", "on"}
+
+
+# ---------------------------------------------------------------- 小工具
+
+
+def _git(args: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str]:
+    """复用现有 git 壳（可在测试里 patch 这一层，不真连网络）。"""
+    return archive._git(args, cwd, timeout)
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    """把 token 原文与 URL 编码形式都换成 ***——日志/状态文件里绝不出现凭证。"""
+    out = str(text or "")
+    for secret in secrets:
+        s = str(secret or "").strip()
+        if not s:
+            continue
+        for form in (s, quote(s, safe="")):
+            if form:
+                out = out.replace(form, "***")
+    return out
+
+
+def _as_bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in _TRUE
+
+
+def _safe_subpath(raw: Any, default: str = DEFAULT_PATH) -> tuple[str, bool]:
+    """仓库内子目录：挡掉 ``..``、绝对路径与盘符，避免写出镜像目录。
+
+    返回 (归一化后的路径, 是否因不安全而回落)。没填用默认值，不算「不安全」。
+    """
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s:
+        return default, False
+    if s.startswith("/") or ":" in s or ".." in s.split("/"):
+        return default, True
+    return "/".join(p for p in s.split("/") if p and p != ".") or default, False
+
+
+def _repo_parts(repo: str, provider: str) -> tuple[str, str]:
+    """把 owner/name、完整 https URL、scp 式 git@host:path 归一化成 (host, path)。"""
+    default_host = PROVIDERS[provider]["host"]
+    raw = str(repo or "").strip()
+    if "://" in raw:
+        u = urlparse(raw)
+        host = u.hostname or default_host
+        if u.port:
+            host = f"{host}:{u.port}"
+        path = u.path
+    elif raw.startswith("git@") and ":" in raw:
+        host, path = raw[4:].split(":", 1)
+    else:
+        host, path = default_host, raw
+    path = str(path or "").strip().strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return (host or default_host), path
+
+
+def push_url(cfg: dict[str, Any], token: str) -> str:
+    """一次性 HTTPS 推送 URL：不写进 .git/config，推完即弃。"""
+    spec = PROVIDERS[cfg["provider"]]
+    host, path = _repo_parts(cfg["repo"], cfg["provider"])
+    user = quote(spec["user"], safe="")
+    return f"https://{user}:{quote(token, safe='')}@{host}/{path}.git"
+
+
+def display_url(cfg: dict[str, Any]) -> str:
+    """给人看的 URL：凭证位置永远是 ***。"""
+    spec = PROVIDERS[cfg["provider"]]
+    host, path = _repo_parts(cfg["repo"], cfg["provider"])
+    return f"https://{spec['user']}:***@{host}/{path}.git"
+
+
+# ---------------------------------------------------------------- 配置
+
+
+def mirror_root() -> Path:
+    """镜像根目录：默认放工作区 state 下，可由顶层 remote_mirror_root 覆盖。"""
+    cfg = core.WORKSPACE / BACKUP_CFG
+    raw = ""
+    if cfg.exists():
+        try:
+            data = core.load_json(cfg)
+            if isinstance(data, dict):
+                raw = str(data.get("remote_mirror_root") or "")
+        except (core.Validation, ValueError, TypeError, OSError):
+            pass
+    root = Path(raw.strip()).expanduser() if raw.strip() else core.WORKSPACE / DEFAULT_MIRROR_NAME
+    return root
+
+
+def remote_configs() -> tuple[list[dict[str, Any]], list[str]]:
+    """读 ``remotes`` 段并归一化。返回 (配置列表, 告警行)。
+
+    告警只说「忽略了什么」，绝不回显配置里的值（尤其是误写的 token）。
+    """
+    cfg = core.WORKSPACE / BACKUP_CFG
+    if not cfg.exists():
+        return [], []
+    try:
+        data = core.load_json(cfg)
+    except (core.Validation, ValueError, TypeError, OSError):
+        return [], []
+    raw = (data or {}).get("remotes") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return [], []
+
+    out: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            warnings.append(f"远端 #{i + 1} 不是对象，已忽略")
+            continue
+        provider = str(item.get("provider") or "").strip().lower()
+        repo = str(item.get("repo") or "").strip()
+        if provider not in PROVIDERS or not repo:
+            warnings.append(f"远端 #{i + 1} 的 provider 或 repo 无效，已忽略")
+            continue
+        if "token" in item:
+            warnings.append(f"远端 #{i + 1} 配置里写了 token 字段，已忽略：凭证只能放环境变量")
+
+        default_env = PROVIDERS[provider]["env"]
+        env_name = str(item.get("token_env") or default_env).strip()
+        if not _ENV_RE.match(env_name):
+            warnings.append(f"远端 #{i + 1} 的 token_env 不像环境变量名，改用 {default_env}")
+            env_name = default_env
+
+        branch = str(item.get("branch") or DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
+        path, unsafe_path = _safe_subpath(item.get("path"))
+        if unsafe_path:
+            warnings.append(f"远端 #{i + 1} 的 path 不安全，已回落到 {DEFAULT_PATH}")
+
+        out.append(
+            {
+                "key": f"{provider}:{repo}",
+                "provider": provider,
+                "repo": repo,
+                "branch": branch,
+                "path": path,
+                "enabled": _as_bool(item.get("enabled"), True),
+                "token_env": env_name,
+            }
+        )
+    return out, warnings
+
+
+def has_remotes() -> bool:
+    """daily_backup 用：有没有启用的远端，决定要不要跑这一层。"""
+    configs, _ = remote_configs()
+    return any(c["enabled"] for c in configs)
+
+
+# ---------------------------------------------------------------- 状态文件（原子写）
+
+
+def load_state() -> dict[str, Any]:
+    path = core.WORKSPACE / STATE_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = core.load_json(path)
+        return data if isinstance(data, dict) else {}
+    except (core.Validation, ValueError, TypeError, OSError):
+        return {}  # 坏状态不该阻断同步
+
+
+def write_state(state: dict[str, Any]) -> None:
+    """tempfile + os.replace：写一半断电也不会留下半份 JSON。"""
+    path = core.WORKSPACE / STATE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".remote-sync-last.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+# ---------------------------------------------------------------- 同步主流程
+
+
+def _mirror_dir(cfg: dict[str, Any], root: Path) -> Path:
+    """每个远端一套镜像：用 repo 的短摘要做后缀，避免 a/b 与 a_b 撞目录名。"""
+    digest = hashlib.sha1(cfg["repo"].encode("utf-8")).hexdigest()[:8]
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", cfg["repo"]).strip("_") or "repo"
+    return root / f"{cfg['provider']}-{safe[:40]}-{digest}"
+
+
+def _sync_one(
+    cfg: dict[str, Any], root: Path, members: list[tuple[Path, str]], day: str, now: datetime
+) -> tuple[dict[str, Any], str | None]:
+    """同步一个远端。返回 (结果记录, 要给 stderr 的一行或 None)。不抛异常。"""
+    secrets: list[str] = []
+    result: dict[str, Any] = {
+        "key": cfg["key"],
+        "provider": cfg["provider"],
+        "repo": cfg["repo"],
+        "branch": cfg["branch"],
+        "path": cfg["path"],
+        "status": "failed",
+        "at": now.isoformat(timespec="seconds"),
+        "sha": None,
+        "error": None,
+    }
+
+    def fail(msg: str, status: str = "failed") -> tuple[dict[str, Any], str | None]:
+        text = redact(msg, secrets)
+        result["status"] = status
+        result["error"] = text
+        return result, f"{cfg['provider']} {cfg['repo']}: {text}"
+
+    token = os.environ.get(cfg["token_env"], "").strip()
+    if not token:
+        return fail(f"环境变量 {cfg['token_env']} 未设置或为空，已跳过", "skipped")
+    secrets.append(token)
+
+    try:
+        mirror = _mirror_dir(cfg, root)
+        mirror.mkdir(parents=True, exist_ok=True)
+        if not (mirror / ".git").exists():
+            rc, out = _git(["init"], mirror)
+            if rc != 0:
+                return fail(f"git init 失败：{out}")
+            _git(["branch", "-M", cfg["branch"]], mirror)
+
+        day_dir = mirror / cfg["path"] / day
+        for src, rel in members:
+            dst = day_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+
+        rc, out = _git(["add", "-A"], mirror)
+        if rc != 0:
+            return fail(f"git add 失败：{out}")
+        rc, out = _git(["status", "--porcelain"], mirror)
+        if rc != 0:
+            return fail(f"git status 失败：{out}")
+        if not out.strip():
+            rc2, sha = _git(["rev-parse", "HEAD"], mirror)
+            result.update(status="skipped", sha=(sha.strip() if rc2 == 0 else None))
+            return result, None  # 内容没变：不 commit、不 push，也不吵
+
+        rc, out = _git(["commit", "-m", f"remote sync {day}"], mirror)
+        if rc != 0:
+            return fail(f"git commit 失败：{out}")
+        rc2, sha = _git(["rev-parse", "HEAD"], mirror)
+        if rc2 != 0 or not sha.strip():
+            return fail(f"git rev-parse 失败：{sha or out}")
+        result["sha"] = sha.strip()
+
+        # 一次性 URL：不 git remote add，token 不落到 .git/config。
+        rc, out = _git(["push", push_url(cfg, token), f"HEAD:refs/heads/{cfg['branch']}"], mirror)
+        if rc != 0:
+            return fail(f"推送失败：{out}")
+        result["status"] = "ok"
+        return result, None
+    except Exception as e:  # 单家异常不能拖垮别家，也不能让本地备份失败
+        return fail(f"同步异常 {type(e).__name__}: {e}")
+
+
+def sync_all(now: datetime | None = None, provider: str | None = None) -> list[str]:
+    """同步所有启用的远端。返回要报给 stderr / daily_backup 的错误行（已脱敏）。"""
+    now = now or datetime.now().astimezone()
+    configs, warnings = remote_configs()
+    lines = [f"远端配置：{w}" for w in warnings]
+    targets = [c for c in configs if c["enabled"]]
+    if provider:
+        targets = [c for c in targets if c["provider"] == provider]
+    if not targets:
+        return lines
+
+    if _git(["--version"], core.WORKSPACE)[0] != 0:
+        lines.extend(f"{c['provider']} {c['repo']}: git 不可用，先装 git" for c in targets)
+        return lines
+
+    members = archive.archive_members()
+    if not members:
+        lines.extend(f"{c['provider']} {c['repo']}: 工作区没有可归档的档案，已跳过" for c in targets)
+        return lines
+
+    root = mirror_root()
+    previous = {r.get("key"): r for r in (load_state().get("results") or []) if isinstance(r, dict)}
+    results: dict[str, dict[str, Any]] = {}
+    for cfg in configs:
+        old = previous.get(cfg["key"], {})
+        if not cfg["enabled"] or (provider and cfg["provider"] != provider):
+            rec = dict(old)
+            rec.update(
+                key=cfg["key"],
+                provider=cfg["provider"],
+                repo=cfg["repo"],
+                branch=cfg["branch"],
+                path=cfg["path"],
+                status="disabled" if not cfg["enabled"] else rec.get("status", "skipped"),
+            )
+            results[cfg["key"]] = rec
+            continue
+        rec, line = _sync_one(cfg, root, members, now.date().isoformat(), now)
+        if line:
+            lines.append(line)
+        # 最后一次成功的时间与 sha 跨次保留：今天失败不等于昨天的副本不存在。
+        if rec["status"] == "ok":
+            rec["last_ok_at"] = now.isoformat(timespec="seconds")
+            rec["last_ok_sha"] = rec["sha"]
+        else:
+            rec["last_ok_at"] = old.get("last_ok_at")
+            rec["last_ok_sha"] = old.get("last_ok_sha")
+        results[cfg["key"]] = rec
+
+    state = {"at": now.isoformat(timespec="seconds"), "results": [results[k] for k in sorted(results)]}
+    try:
+        write_state(state)
+    except OSError as e:
+        lines.append(f"状态文件写不进去（{STATE_FILE}）：{e}")
+    return lines
+
+
+def dry_run_plan(provider: str | None = None) -> list[str]:
+    """只看会推什么：读配置 + 列文件 + 显示脱敏 URL，绝不调 git / 写状态。"""
+    configs, warnings = remote_configs()
+    targets = [c for c in configs if c["enabled"]]
+    if provider:
+        targets = [c for c in targets if c["provider"] == provider]
+    lines = [f"remote-sync: [dry-run] 远端配置告警：{w}" for w in warnings]
+    if not targets:
+        lines.append("remote-sync: [dry-run] 没有启用的远端（检查 rules/backup.json 的 remotes 段）")
+        return lines
+    members = archive.archive_members()
+    day = datetime.now().astimezone().date().isoformat()
+    for cfg in targets:
+        mirror = _mirror_dir(cfg, mirror_root())
+        present = "已设置" if os.environ.get(cfg["token_env"], "").strip() else "未设置"
+        lines.append(
+            f"remote-sync: [dry-run] {cfg['provider']} {cfg['repo']} → {display_url(cfg)} "
+            f"(branch={cfg['branch']}, path={cfg['path']}, token_env={cfg['token_env']}={present})"
+        )
+        lines.append(
+            f"remote-sync: [dry-run]   镜像 {mirror / cfg['path'] / day}，归档 {len(members)} 个文件"
+        )
+    lines.append("remote-sync: [dry-run] 不会 commit / push，也不会写状态文件")
+    return lines
+
+
+def format_status() -> list[str]:
+    """``--status``：读上次结果，人话一行一个远端。"""
+    state = load_state()
+    if not state:
+        return ["remote-sync: 还没有同步记录（跑一次 `rtc remote-sync`，或等 plan 自动跑）"]
+    lines = [f"remote-sync: 上次运行 {state.get('at', '?')}"]
+    for rec in state.get("results") or []:
+        if not isinstance(rec, dict):
+            continue
+        tail = f"  sha={rec.get('sha') or '—'}" if rec.get("sha") else ""
+        ok = rec.get("last_ok_at")
+        if ok:
+            tail += f"  最近成功 {ok} {rec.get('last_ok_sha') or ''}"
+        if rec.get("error"):
+            tail += f"  错误：{rec['error']}"
+        lines.append(
+            f"remote-sync: {rec.get('provider', '?')} {rec.get('repo', '?')}  {rec.get('status', '?')}{tail}"
+        )
+    return lines
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def cmd_remote_sync(args: argparse.Namespace) -> int:
+    if args.status:
+        for line in format_status():
+            print(line)
+        return 0
+    if args.dry_run:
+        for line in dry_run_plan(args.provider):
+            print(line)
+        return 0
+
+    errors = sync_all(provider=args.provider)
+    for line in errors:
+        print(f"remote-sync: {line}", file=sys.stderr)
+    if errors:
+        return 3
+    print("remote-sync: 同步完成（详情见 state/.remote-sync-last.json）")
+    return 0
