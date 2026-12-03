@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -156,6 +157,78 @@ class TestWeixinILink(unittest.TestCase):
         self.assertIn("stdout", result.detail)
         self.assertEqual(adapter.receive(), [])
         self.assertEqual(adapter.describe().status, "ready")
+
+
+class TestEnabledParsing(unittest.TestCase):
+    """nqble P2 回归：enabled 严格解析，格式错误一律 fail-closed，不启用投递。"""
+
+    def _enabled(self, raw: Any) -> bool:
+        with redirect_stderr(StringIO()):
+            return channel.ChannelConfig.from_raw(raw).enabled
+
+    def test_string_false_does_not_enable(self):
+        # nqble 合成用例：非空字符串 "false" 曾因 bool("false") 为真而启用渠道。
+        # "false" 现在是显式白名单值——合法，所以 disabled 且不告警。
+        with redirect_stderr(StringIO()) as err:
+            config = channel.ChannelConfig.from_raw({"enabled": "false"})
+        self.assertIs(config.enabled, False)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_real_bools_pass_through(self):
+        self.assertIs(self._enabled({"enabled": True}), True)
+        self.assertIs(self._enabled({"enabled": False}), False)
+
+    def test_whitelisted_strings_case_insensitive(self):
+        cases = (
+            ("true", True),
+            ("TRUE", True),
+            ("Yes", True),
+            (" 1 ", True),
+            ("false", False),
+            ("False", False),
+            ("0", False),
+            ("no", False),
+            (" NO ", False),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertIs(self._enabled({"enabled": value}), expected)
+
+    def test_malformed_values_fail_closed(self):
+        for value in (1, 0, -1, None, [], {}, "maybe", ["true"]):
+            with self.subTest(value=value):
+                self.assertIs(self._enabled({"enabled": value}), False)
+
+    def test_missing_enabled_is_disabled_without_warning(self):
+        with redirect_stderr(StringIO()) as err:
+            self.assertIs(channel.ChannelConfig.from_raw({}).enabled, False)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_warning_does_not_echo_sensitive_value(self):
+        secret = "super-secret-token"
+        with redirect_stderr(StringIO()) as err:
+            self.assertIs(channel.ChannelConfig.from_raw({"enabled": secret}).enabled, False)
+        text = err.getvalue()
+        self.assertNotIn(secret, text)
+        self.assertIn("str", text)  # 只留类型诊断
+
+    def test_registry_stays_disabled_on_malformed_value(self):
+        spy = SpyAdapter("spy")
+        with redirect_stderr(StringIO()) as err:
+            registry = channel.ChannelRegistry({"spy": {"enabled": "maybe", "target": "T"}})
+        registry.register(spy)
+        self.assertFalse(registry.is_enabled("spy"))
+        self.assertTrue(registry.dispatch("spy", "hi").skipped)
+        self.assertEqual(spy.calls, [])
+        self.assertIn("channel[spy]", err.getvalue())
+
+    def test_registry_stays_disabled_on_nqble_value(self):
+        spy = SpyAdapter("spy")
+        registry = channel.ChannelRegistry({"spy": {"enabled": "false", "target": "T"}})
+        registry.register(spy)
+        self.assertFalse(registry.is_enabled("spy"))
+        self.assertTrue(registry.dispatch("spy", "hi").skipped)
+        self.assertEqual(spy.calls, [])
 
 
 class TestConfig(unittest.TestCase):

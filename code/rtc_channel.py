@@ -50,9 +50,38 @@ DEFAULT_CONFIG: dict[str, Any] = {
 # 未接入的统一口径：缺凭证、缺用户决策，二者缺一不可。
 _NOT_CONNECTED = "未接入：需用户提供凭证并确认渠道优先级与投递目标（设计层不代用户决策）"
 
+# enabled 的显式白名单（大小写不敏感，解析前 strip）。
+# 不在白名单里的值一律 fail-closed，绝不用 bool(value) 把 "false" 之类非空字符串判成真。
+_TRUE_STRINGS = frozenset({"true", "1", "yes"})
+_FALSE_STRINGS = frozenset({"false", "0", "no"})
+
 
 class NotConnectedError(RuntimeError):
     """渠道未接入：占位 adapter 的 send/receive 一律抛这个，绝不静默成功。"""
+
+
+def _parse_enabled(value: Any, *, channel: str = "") -> bool:
+    """严格解析 enabled：真 bool 或显式白名单字符串才认，其余一律 False（fail-closed）。
+
+    只认 True/False 与 ``true/false/1/0/yes/no``（大小写不敏感、去首尾空白）。
+    数字（含 1/0）、None、list、dict 以及其他字符串都不是合法启用值：一律不启用，
+    并在 stderr 留一行类型诊断（沿用项目「失败说话、不阻断」口径）——
+    不回显原始值，避免把配置里的敏感内容打进日志；绝不抛异常打断配置读取。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_STRINGS:
+            return True
+        if normalized in _FALSE_STRINGS:
+            return False
+    prefix = f"channel[{channel}]" if channel else "channel"
+    print(
+        f"{prefix}: enabled 值无法识别（类型 {type(value).__name__}），按未启用处理",
+        file=sys.stderr,
+    )
+    return False
 
 
 # ---------------------------------------------------------------- 数据结构
@@ -103,11 +132,11 @@ class ChannelConfig:
     target: str = ""
 
     @classmethod
-    def from_raw(cls, raw: Any) -> ChannelConfig:
-        """配置边界解析：只认 dict；任何异常形状都按「禁用」处理，不放行渠道。"""
+    def from_raw(cls, raw: Any, *, channel: str = "") -> ChannelConfig:
+        """配置边界解析：只认 dict；enabled 严格解析，异常形状一律禁用，不放行渠道。"""
         if isinstance(raw, dict):
             return cls(
-                enabled=bool(raw.get("enabled", False)),
+                enabled=_parse_enabled(raw.get("enabled", False), channel=channel),
                 target=str(raw.get("target") or ""),
             )
         return cls()
@@ -279,7 +308,7 @@ class ChannelRegistry:
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self._adapters: dict[str, ChannelAdapter] = {}
         self._config: dict[str, ChannelConfig] = {
-            str(name): ChannelConfig.from_raw(raw) for name, raw in (config or {}).items()
+            str(name): ChannelConfig.from_raw(raw, channel=str(name)) for name, raw in (config or {}).items()
         }
 
     def register(self, adapter: ChannelAdapter, *, enabled: bool | None = None) -> None:

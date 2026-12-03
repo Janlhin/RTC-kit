@@ -81,6 +81,25 @@ ChannelRegistry  ←读─  rules/channels.json（只放 enabled / target；凭�
 - 坏格式文件明确报错，不会静默放行任何渠道。
 - `ChannelConfig.from_raw` 对异常形状按「禁用」处理：配置错误不会打开投递通道。
 
+### `enabled` 的取值与 fail-closed 规则
+
+`enabled` **只接受真布尔**与**显式白名单字符串**（大小写不敏感，解析前去掉首尾空白）：
+
+| 类别 | 接受的值 | 结果 |
+|---|---|---|
+| 真布尔 | `true` / `false`（JSON 里写 `true` / `false`，不加引号） | 原样 |
+| 字符串（白名单） | `"true"` / `"1"` / `"yes"`（及大小写变体、带空白） | 启用 |
+| 字符串（白名单） | `"false"` / `"0"` / `"no"`（及大小写变体、带空白） | 禁用 |
+
+**其他任何值一律视为「未启用」（fail-closed）**：白名单外的字符串（如 `"maybe"`）、
+数字（`1` / `0` 等）、`null` / `None`、数组 `[]`、对象 `{}` 都不会启用渠道。解析不会抛
+异常打断配置读取；遇到无法识别的值时只在 stderr 留一行**类型诊断**（如
+`channel[dingtalk]: enabled 值无法识别（类型 str），按未启用处理`），**不回显原始值**，
+避免把配置里的敏感内容打进日志。缺 `enabled` 字段等价于 `false`，不告警。
+
+> 之所以不用 `bool(value)`：非空字符串（包括 `"false"`）在 Python 里为真，会把禁用配置
+> 误判成启用。显式白名单 + fail-closed 才符合「配置错误不会打开投递通道」的口径。
+
 ## 6. dry-run 怎么验
 
 在临时工作区跑下面这段，确认渠道清单与落盘内容（不触网、不改核心）：
@@ -111,7 +130,8 @@ python -m unittest discover -s code/tests -p "test_channel.py" -v
 ```
 
 覆盖：注册表注册/查询/描述、dry-run 发送落盘、禁用渠道不调用 adapter、占位 adapter 明确报
-未接入、配置加载与「启用不等于接入」。
+未接入、配置加载与「启用不等于接入」、`enabled` 严格解析与 fail-closed（含 nqble 合成用例
+`{"enabled": "false"}` 不得启用）。
 
 ## 7. 如何新增渠道
 
