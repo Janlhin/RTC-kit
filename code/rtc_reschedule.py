@@ -53,6 +53,8 @@ _POLITE_PREFIXES: tuple[str, ...] = ("能不能", "可不可以", "可以", "可
 _LEAD_CONNECTORS = "到至为成了在"
 _TRAIL_PARTICLES = "吧啊呢嘛哈呀噢哦呗啦吗么"
 _PUNCT_RE = re.compile(r"[。.！!？?；;，,、~～]")
+# Check numeric separators before punctuation removal can join their digits.
+_DECIMAL_RE = re.compile(rf"\d(?:\s*(?:{_PUNCT_RE.pattern}|．))+\s*\d|(?<!\d)[.．]\s*\d")
 
 _INTENT_RE = re.compile(
     r"^(?:(?:" + "|".join(re.escape(word) for word in _POLITE_PREFIXES) + r"))?"
@@ -101,6 +103,12 @@ def parse_reply(text: str | None, now: datetime, tz: tzinfo) -> RescheduleParse:
     m = _INTENT_RE.match(normalized)
     if not m:
         return RescheduleParse(intent=False)
+
+    if _DECIMAL_RE.search(text):
+        return RescheduleParse(
+            intent=True,
+            reason="现有契约不支持小数或分隔的数字；请使用整数分钟或「半小时」",
+        )
 
     tail = normalized[m.end() :].lstrip(_LEAD_CONNECTORS).rstrip(_TRAIL_PARTICLES)
     if not tail:

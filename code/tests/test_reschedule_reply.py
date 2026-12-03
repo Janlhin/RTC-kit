@@ -74,6 +74,53 @@ class ParseReplyCase(unittest.TestCase):
                 self.assertEqual(r.minutes, minutes)
                 self.assertEqual(r.reason, "")
 
+    def test_decimal_durations_are_rejected_before_punctuation_removal(self):
+        for text in (
+            "推迟1.5小时",
+            "推迟0.5小时",
+            "推迟1.5分钟",
+            "推迟１．５小时",
+            "推迟1。5小时",
+            "推迟1,5小时",
+            "推迟.5小时",
+            "推迟1 . 5小时",
+        ):
+            with self.subTest(text=text):
+                result = rtc_reschedule.parse_reply(text, NOW, SH)
+                self.assertTrue(result.intent)
+                self.assertIsNone(result.minutes)
+                self.assertIn("小数", result.reason)
+
+    def test_repeated_and_mixed_numeric_separators_are_rejected(self):
+        for text in (
+            "推迟1,,5小时",
+            "推迟1。。5小时",
+            "推迟1.,5小时",
+            "推迟1，。5小时",
+            "推迟1 , ， 5小时",
+            "推迟１，，５小时",
+            "推迟1;;5小时",
+            "推迟1!?5小时",
+            "推迟1~5小时",
+            "推迟1、5小时",
+            "推迟1．，5分钟",
+        ):
+            with self.subTest(text=text):
+                result = rtc_reschedule.parse_reply(text, NOW, SH)
+                self.assertTrue(result.intent)
+                self.assertIsNone(result.minutes)
+                self.assertTrue(result.reason)
+
+    def test_sentence_punctuation_and_half_hours_remain_supported(self):
+        for text, minutes in (
+            ("推迟30分钟。", 30),
+            ("推迟一个半小时！", 90),
+            ("推迟，30分钟", 30),
+            ("改到9:30", 144),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(rtc_reschedule.parse_reply(text, NOW, SH).minutes, minutes)
+
     def test_cross_day_absolute_time_rejected(self):
         r = rtc_reschedule.parse_reply("改到明天3点", NOW, SH)
         self.assertTrue(r.intent, "识别出改期意图，不能按普通 ack 静默确认")
@@ -87,7 +134,7 @@ class ParseReplyCase(unittest.TestCase):
         self.assertIsNone(r.minutes, "同日改期不得跨夜，口径与 --snooze 一致")
 
     def test_plain_replies_have_no_intent(self):
-        for text in ("知道了", "好了", "别响了", "起了", "", None):
+        for text in ("知道了", "好了", "别响了", "起了", "知道了1.5", "", None):
             with self.subTest(text=text):
                 r = rtc_reschedule.parse_reply(text, NOW, SH)
                 self.assertFalse(r.intent)
@@ -188,6 +235,33 @@ class AckTextRescheduleCase(unittest.TestCase):
         self.assertIn("没听懂", err)
         self.assertEqual(self.window("wake"), before)
         self.assertEqual(self.state()["rev"], rev_before)
+
+    def test_decimal_reply_does_not_change_schedule_or_ledger(self):
+        paths = [self.ws / "rules" / "routines.json", self.ws / "state" / "alarms.json"]
+        before = [p.read_bytes() for p in paths]
+        for text in ("推迟1.5小时", "推迟0.5小时", "推迟1.5分钟", "推迟１．５小时"):
+            with self.subTest(text=text):
+                rc, out, err = self.cli("ack", "--text", text, now=ACK_NOW)
+                self.assertEqual(rc, 3)
+                self.assertEqual(out, "")
+                self.assertIn("小数", err)
+                self.assertEqual([p.read_bytes() for p in paths], before)
+
+    def test_separator_runs_do_not_change_schedule_or_ledger(self):
+        paths = [self.ws / "rules" / "routines.json", self.ws / "state" / "alarms.json"]
+        before = [p.read_bytes() for p in paths]
+        for text in ("推迟1,,5小时", "推迟1。。5小时", "推迟1，。5分钟", "推迟1!?5小时"):
+            with self.subTest(text=text):
+                rc, out, err = self.cli("ack", "--text", text, now=ACK_NOW)
+                self.assertEqual(rc, 3)
+                self.assertEqual(out, "")
+                self.assertTrue(err)
+                self.assertEqual([p.read_bytes() for p in paths], before)
+
+    def test_explicit_integer_snooze_still_overrides_decimal_text(self):
+        rc, _, err = self.cli("ack", "--snooze", "15", "--text", "推迟1.5小时", now=ACK_NOW)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("wake")["snoozeStep"], 15)
 
     def test_explicit_snooze_overrides_text_detection(self):
         rc, _, err = self.cli("ack", "--snooze", "15", "--text", "推迟半小时", now=ACK_NOW)
