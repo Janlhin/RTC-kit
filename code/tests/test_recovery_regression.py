@@ -112,6 +112,37 @@ class RecoveryRegression(unittest.TestCase):
         self.assertIn("写入冲突", err)
         self.assertEqual(self.events("recovery"), [], "没写成就不要记 recovery 事件")
 
+    def test_recovery_retries_after_archive_conflict(self):
+        """归档冲突时账本尚未推进，下一 tick 仍能重试，不能永久丢掉停摆记录。"""
+        self.prepare_outage()
+        orig = rtc.atomic_write
+
+        def fake(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE and any(
+                h.get("missedReason") == "host_outage" for h in data.get("history", [])
+            ):
+                raise rtc.Conflict("injected: recovery write conflict")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = fake
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+        rc, out, err = self.run_due("2026-11-11T09:00:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertEqual(self.events("recovery"), [])
+        stale = json.loads(self.ws.joinpath("state", "alarms.json").read_text(encoding="utf-8"))
+        self.assertEqual(stale["planDate"], "2026-11-09", "归档冲突时 planDate 不应推进")
+
+        # 冲突路径不推进 lastOkAt 之外的账本；下一 tick（超过两个 tick）重试成功
+        rtc.atomic_write = orig
+        rc, out, err = self.run_due("2026-11-11T09:15:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("刚恢复", out)
+        self.assertEqual(len(self.events("recovery")), 1)
+        state = json.loads(self.ws.joinpath("state", "alarms.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["planDate"], "2026-11-11")
+        self.assertTrue(any(h.get("missedReason") == "host_outage" for h in state["history"]))
+
     def test_recovery_notice_survives_later_write_conflict(self):
         """归档已提交后，后续 fire 写入冲突不应吞掉已经落盘的恢复提示。"""
         self.prepare_outage()

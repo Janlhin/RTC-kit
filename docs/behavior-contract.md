@@ -159,7 +159,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 - 判定要两条证据凑齐：`attemptAt` 陈旧超过两个 tick（10 分钟）**且**账本滞后于今天（旧 `planDate` 还没补建），才进入恢复路径。心跳陈旧但账本是今天的（同日稀疏 tick、有意静默）不算停摆；心跳新鲜的连续调度一次都不进入。
 - 恢复归档是确定性账本修复，不依赖模型在线：旧 `planDate` 与今天之间错过的窗口记 `missed` / `host_outage`，暂停期与显式禁用日不算漏响。
 - 同一停摆以停摆前最后一次 `attemptAt` 为身份，`events` 记一条 `kind=recovery`；重复核对不二次归档、不重复投递。
-- 恢复提示只有一条，走 `due` stdout；状态冲突未写成时不投递（沿用 due 静默口径）。
+- 恢复提示只有一条，走 `due` stdout；归档写入冲突时不投递、下一 tick 重试（冲突时账本尚未推进，沿用 due 静默口径）；归档已写成后提示即时投递，后续 fire 写入冲突不吞掉这条已落盘的提示。
 - `due --bootstrap` 是宿主重启钩子的显式核对入口，不新增子命令；心跳新鲜或账本是今天时不伪造停摆。
 
 ## 5c. 审计日志契约（`state/audit.jsonl`）
