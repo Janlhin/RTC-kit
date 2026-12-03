@@ -55,13 +55,13 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 | 命令 | stdout | 退出码 | 诊断 |
 |---|---|---|---|
 | `plan` | 空 | 0（含冲突）/ 3（配置非法） | stderr 一行 + `state/conflicts.jsonl` |
-| `due` | 正文或空（**冲突时为空**） | 0 / 3 | stderr + `state/conflicts.jsonl` |
+| `due` | 正文或空（**写冲突时为空**，唯一例外见 §5b 恢复归档已落盘的提示） | 0 / 3 | stderr + `state/conflicts.jsonl` |
 | `ack` | 空 | 0 / 2（重试耗尽）/ 3（外部回调参数不全、`--snooze` 非正整数或跨夜）/ 4（找不到窗口或日期不符） | stderr + `state/conflicts.jsonl` |
 | `check` / `cancel` / `postpone` / `complete` / `disable` / `enable` | 空 | 0 / 2 / 3 / 4 | stderr |
 | `history` / `events` / `stats` / `status` | 正文 | 0 / 4 | stderr |
 
 **stdout 就是投递通道。** 非空 = 用户会收到一条消息；空 = 静默。所以：
-交互命令的 stdout 必须为空，冲突时 `due` 的 stdout 也必须为空。
+交互命令的 stdout 必须为空，冲突时 `due` 的 stdout 也必须为空；唯一例外：停摆恢复归档已成功落盘时，其提示在后续 fire 写冲突时仍投递（§5b），因为它陈述的是已落盘事实、不是未写成的提醒正文。
 
 **退出码 2 不等于“这次失败要通知用户”**：宿主 `--failure-deliver` 会把非零退出变
 成一条失败通知。正常竞态不是失败，因此 `due` / `plan` 冲突**退出 0**；
@@ -98,7 +98,7 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 | 命令 | 冲突行为 | 为什么 |
 |---|---|---|
 | `plan` | 不重试，退出 0，stderr 一行 | 冲突说明别人刚写过，下一次 cron 会重跑 |
-| `due` | 不重试，**空 stdout**，退出 0 | 跳过一 tick 最坏是晚 5 分钟，`fireCount ≥ expectFires` 保证不会无限重复 |
+| `due` | 不重试，**空 stdout**，退出 0（恢复归档已落盘的提示除外，见 §5b） | 跳过一 tick 最坏是晚 5 分钟，`fireCount ≥ expectFires` 保证不会无限重复 |
 | `ack` | 有界重读重试，最多 3 次（10–50 ms 退避） | 用户不会再说一遍，丢了就是真丢 |
 
 `ack` 重试的三条硬要求：
