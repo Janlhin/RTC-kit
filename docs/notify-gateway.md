@@ -44,6 +44,12 @@ rtc_gateway.dispatch()
 - **回执仍由宿主产生**：gateway 不伪造回执。`receipts` 参数是 `(window, channel) -> "ok"|"fail"`
   的映射，由调用方在拿到宿主回执后提供；没提供就是「无回执」。
 
+**接入外部渠道 adapter 的注意点**：`adapters` 参数按名字注入，签名需是
+`send(message, channel, config, at) -> AdapterOutcome(accepted, detail)`。渠道层若已有自己的
+adapter 协议，可用薄桥接适配，**不必改 gateway**。因为 `adapter_name()` 缺省返回
+`dry-run`，真实渠道必须在 `adapter_for` 里**显式映射**（如 `{"weixin": "weixin-ilink"}`），
+否则永远走 dry-run。禁用或未接入的渠道应返回 `accepted=False`，由三态逻辑统一写 fail 账。
+
 ## 3. 配置
 
 配置文件：`<workspace>/state/gateway.json`（不存在 = 全关默认）。由 `load_config()` 读取。
