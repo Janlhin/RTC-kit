@@ -206,5 +206,29 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(registry.is_enabled("qq"))
 
 
+class TestGatewayBridge(unittest.TestCase):
+    """薄桥接：对齐 rtc_gateway 的 send(message, channel, config, at) 调用约定。"""
+
+    def test_bridge_covers_all_channels_and_accepts_dry_run(self):
+        with tempfile.TemporaryDirectory(prefix="channel-gw-") as tmp:
+            adapters = channel.gateway_adapters(channel.build_registry(Path(tmp)))
+            self.assertEqual(list(adapters), ["dingtalk", "dry-run", "feishu", "qq", "weixin-ilink"])
+            outcome = adapters["dry-run"].send("正文", "dry-run", None, None)
+            self.assertTrue(outcome.accepted)
+            self.assertIn("未外发", outcome.detail)
+
+    def test_bridge_maps_not_connected_and_disabled_to_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="channel-gw-") as tmp:
+            adapters = channel.gateway_adapters(channel.build_registry(Path(tmp)))
+            outcome = adapters["dingtalk"].send("正文", "dingtalk", None, None)
+            self.assertFalse(outcome.accepted)
+            self.assertIn("未接入", outcome.detail)
+            disabled = channel.gateway_adapters(
+                channel.build_registry(Path(tmp), {"channels": {"dry-run": {"enabled": False}}})
+            )["dry-run"].send("正文", "dry-run", None, None)
+            self.assertFalse(disabled.accepted)
+            self.assertIn("未启用", disabled.detail)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

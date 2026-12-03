@@ -352,6 +352,46 @@ def build_registry(workspace: Path, config: dict[str, Any] | None = None) -> Cha
     return registry
 
 
+# ---------------------------------------------------------------- gateway 注入桥接
+
+
+@dataclass(frozen=True)
+class GatewayOutcome:
+    """鸭子类型对齐 rtc_gateway.AdapterOutcome：只提供对方读取的 accepted / detail。
+
+    不 import rtc_gateway——两个模块可能在不同分支上演进，按属性名对齐即可。
+    """
+
+    accepted: bool
+    detail: str = ""
+
+
+class GatewayAdapterBridge:
+    """把本层渠道包装成 rtc_gateway 可注入的 Adapter。
+
+    rtc_gateway 的调用约定：send(message, channel, config, at) -> AdapterOutcome。
+    本桥接只做签名与结果形态转换：不接真实服务、不写回执、不碰 rtc_core 判定链路。
+    """
+
+    def __init__(self, registry: ChannelRegistry, name: str) -> None:
+        self._registry = registry
+        self._name = name
+
+    def send(self, message: str, channel: str, config: Any, at: Any) -> GatewayOutcome:
+        # 桥接按注册名绑定渠道，渠道配置在 rules/channels.json，不共用 GatewayConfig；
+        # channel / config / at 只为对齐网关签名而保留，本层不消费。
+        try:
+            result = self._registry.dispatch(self._name, message)
+        except NotConnectedError as exc:
+            return GatewayOutcome(accepted=False, detail=str(exc))
+        return GatewayOutcome(accepted=result.ok, detail=result.detail)
+
+
+def gateway_adapters(registry: ChannelRegistry) -> dict[str, GatewayAdapterBridge]:
+    """生成可直接传给 rtc_gateway.dispatch(adapters=...) 的按名映射。"""
+    return {info.name: GatewayAdapterBridge(registry, info.name) for info in registry.describe_all()}
+
+
 def self_check(workspace: Path | None = None) -> int:
     """模块自检：打印渠道清单、dry-run 投递结果与入站回环；不触网，也不改 rtc.py 命令面。"""
     ws = Path(workspace) if workspace is not None else Path.cwd()
@@ -364,6 +404,8 @@ def self_check(workspace: Path | None = None) -> int:
     if isinstance(adapter, DryRunAdapter):
         adapter.record_inbound("self-check inbound", sender="self-check")
     print(adapter.receive())
+    bridge_outcome = gateway_adapters(registry)["dry-run"].send("self-check", "dry-run", None, None)
+    print(bridge_outcome.accepted, bridge_outcome.detail)
     return 0
 
 

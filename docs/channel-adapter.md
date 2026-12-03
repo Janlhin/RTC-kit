@@ -138,3 +138,29 @@ python -m unittest discover -s code/tests -p "test_channel.py" -v
   仍走 `ack --source external`。
 - 本层是独立设计模块，尚未被任何运行时入口调用；接入真实渠道时需另行提案，并同步补凭证
   管理与投递回执的端到端验证。
+
+## 10. 与通知网关（rtc_gateway）的对接
+
+渠道层与 `rtc_gateway` 是两层，互不 import、不改判定链路：网关负责多渠道路由、重试、三态
+（`sent` / `delivered` / `undelivered`）与 `delivery.log` 回执落账；渠道层负责 adapter 协议
+与渠道骨架。两者签名不同——本层 `send(message, target, *, window="")`，网关
+`send(message, channel, config, at)`——不能直接注入，需经薄桥接：
+
+```python
+import rtc_channel as channel
+import rtc_gateway as gateway
+
+registry = channel.build_registry(workspace)
+summary = gateway.dispatch(
+    message,
+    window,
+    adapters=channel.gateway_adapters(registry),
+)
+```
+
+`gateway_adapters(registry)` 返回按渠道名索引的桥接映射，桥接返回鸭子类型
+`GatewayOutcome(accepted, detail)`（对齐网关读取的两个属性，不跨分支 import）。
+禁用渠道与占位未接入渠道一律 `accepted=False`，由网关统一写 fail 账，**不伪造回执**；
+网关的 `config` / `at` 参数本层不消费。注意网关 `adapter_for` 缺省 `dry-run`，需在配置里
+显式映射渠道 → adapter 名（`weixin-ilink` / `dingtalk` / `feishu` / `qq` / `dry-run`）才会
+走到本层——这属于用户待定事项，设计层不替用户决定。
