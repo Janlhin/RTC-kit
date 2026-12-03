@@ -55,9 +55,7 @@ _TRAIL_PARTICLES = "吧啊呢嘛哈呀噢哦呗啦吗么"
 _PUNCT_RE = re.compile(r"[。.！!？?；;，,、~～]")
 
 _INTENT_RE = re.compile(
-    r"^(?:(?:"
-    + "|".join(re.escape(word) for word in _POLITE_PREFIXES)
-    + r"))?"
+    r"^(?:(?:" + "|".join(re.escape(word) for word in _POLITE_PREFIXES) + r"))?"
     r"(?P<verb>" + "|".join(re.escape(word) for word in _RESCHEDULE_VERBS) + r")"
 )
 
