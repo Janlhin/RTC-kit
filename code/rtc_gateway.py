@@ -40,6 +40,24 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+# 公开 API 声明：本模块是注入式抽象层，dispatch / load_config 由上层调用方使用，
+# 当前只在测试与文档中直接覆盖。列入 __all__ 明确其公开契约。
+__all__ = [
+    "SENT",
+    "DELIVERED",
+    "UNDELIVERED",
+    "NO_RECEIPT",
+    "GatewayConfig",
+    "load_config",
+    "AdapterOutcome",
+    "Adapter",
+    "DryRunAdapter",
+    "FileAdapter",
+    "ChannelResult",
+    "GatewaySummary",
+    "dispatch",
+]
+
 import rtc_core
 
 # 三态；取值稳定，别在文档/测试里写死中文再做比较。
@@ -195,7 +213,7 @@ class GatewaySummary:
     def undelivered(self) -> tuple[str, ...]:
         return tuple(r.channel for r in self.results if r.status == UNDELIVERED)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa - 公开序列化 API，由调用方使用；vulture 亦按 noqa 忽略，供调用方使用
         return {
             "message": self.message,
             "window": self.window,

@@ -162,9 +162,7 @@ class TestGatewayDispatch(GatewayCase):
         """失败重试可配置；关闭时只试一次，开启时最多 max_retries+1 次。"""
         cfg = gw.GatewayConfig(channels=["weixin"], retry_on_failure=True, max_retries=2)
         flaky = FlakyAdapter(fail_times=2)
-        summary = gw.dispatch(
-            "早报", "brief-morning", config=cfg, adapters={"dry-run": flaky}, at=AT
-        )
+        summary = gw.dispatch("早报", "brief-morning", config=cfg, adapters={"dry-run": flaky}, at=AT)
         self.assertEqual(summary.results[0].status, gw.SENT)
         self.assertEqual(summary.results[0].attempts, 3)
         self.assertEqual(flaky.calls, 3)
