@@ -9,7 +9,7 @@
 |---|---|---|---|
 | `backup` | 一块盘坏掉 | 其他本地盘的 `RTC-*.zip` | 无 |
 | `gitarchive` | 机器没了 / 换电脑 | 任意 git 远端（URL 原样交给 git） | 系统 git 凭据 / SSH key |
-| `remote-sync`（本文） | 同上，但要三家托管统一记账 | GitHub / GitLab / HuggingFace 私有库 | 环境变量里的 token，代码不落盘 |
+| `remote-sync`（本文） | 同上，但要三家托管统一记账 | GitHub / GitLab / HuggingFace 私有库 | 环境变量里的 token；本模块不写入配置/状态文件（不等于系统层面绝不留存） |
 
 三件事互不干扰：本地 zip 写失败不会挡住远端同步，某一家远端推失败也不会让本地 zip
 或 `gitarchive` 失败。每天 `rtc-plan` 跑一次：zip → gitarchive → 远端同步；成功静默，
@@ -17,7 +17,8 @@
 
 归档内容与 zip 完全一样（`archive_members()`：白名单 `BACKUP_FILES` + `state/schedule/*.json`
 + 程序自己写的三类 `state/backups/*`），推到仓库的 `<path>/<日期>/` 下，例如
-`archive/2026-12-03/rules/routines.json`。天数目录保证幂等——内容没变就不 commit、不 push。
+`archive/2026-12-03/rules/routines.json`。天数目录保证幂等——内容没变且没有未推送 commit 时
+不 commit、不 push；若上一次 push 失败，即使内容没变也会重试那笔未发送的 commit。
 
 ## 配置
 
@@ -101,10 +102,23 @@ $env:HF_TOKEN = "hf_..."
 - `rules/backup.json` 只放环境变量名。配置里若误写了 `token` 字段，代码会忽略它并在告警里
   说「已忽略」——**不会回显值**；同步过程也从不回写配置。
 - 推送 URL 是 `https://<用户>:<token>@host/owner/name.git`，但只作为 `git push` 的一次性参数，
-  **不执行 `git remote add`，token 不落进 `.git/config`**。
-- 所有 git 输出、stderr、状态文件里的错误都经过脱敏（原文与 URL 编码形式都替换成 `***`）。
-- token 经命令行参数传给 git，进程列表里可能短暂可见；这是「不引第三方依赖 + 不落盘」的取舍。
-  更严的环境可以不在本层配该 provider，改用 `gitarchive` 的 SSH key 路径。
+  **本模块不执行 `git remote add`，不会主动把 token 写进 `.git/config`**。这不等于「绝不落盘」：
+  无法排除继承的 git credential helper、`GIT_TRACE*` / `GIT_TRACE_CURL` 等机制记录 URL，
+  token 也会作为子进程参数短暂可见。
+- 本模块输出与状态文件里的 git 输出、stderr、错误都经过脱敏（原文与 URL 编码形式都替换成
+  `***`）；这不覆盖外部进程、系统日志或上述继承机制。
+- token 经命令行参数传给 git，进程列表里可能短暂可见。更严的环境可以不在本层配该 provider，
+  改用 `gitarchive` 的 SSH key 路径。
+
+隔离的凭证输入策略（建议，按需要取用）：
+
+- 用**限定到单个私有仓库、最小权限、最短有效期**的 token，同步完成并核对结果后**立即吊销**；
+  不要复用长期个人 token。
+- 在专用 shell / 专用环境里临时注入（`GITHUB_TOKEN` 等），不要写进 shell 启动文件、
+  共享脚本或 CI 的全局可见变量；跑完清空该环境变量。
+- 同步期间**不要开启** `GIT_TRACE*` / `GIT_TRACE_CURL` 等 tracing，避免 URL 被记进日志。
+- 检查并清理镜像目录的 `.git/config`（本模块不写，但继承的 helper 或恢复流程可能写入）；
+  恢复用的临时 clone 用完即 `git remote remove origin` 或删除整个目录。
 
 ## 跑一次 / 看结果
 
@@ -147,7 +161,8 @@ python code/rtc.py --workspace <工作区> remote-sync
 }
 ```
 
-`status` 取值：`ok` 成功、`failed` 失败、`skipped` 没变化/token 未设置、`disabled` 配置关掉。
+`status` 取值：`ok` 成功、`failed` 失败、`skipped` 没变化且无未推送 commit/token 未设置、
+`disabled` 配置关掉。
 `last_ok_at` / `last_ok_sha` 跨次保留：今天失败不等于昨天那份副本不存在。
 
 ## 恢复

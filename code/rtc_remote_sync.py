@@ -60,7 +60,11 @@ def _git(args: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str]:
 
 
 def redact(text: str, secrets: list[str]) -> str:
-    """把 token 原文与 URL 编码形式都换成 ***——日志/状态文件里绝不出现凭证。"""
+    """把 token 原文与 URL 编码形式都换成 ***。
+
+    只约束本模块输出与状态文件；继承的 credential helper / git tracing 等
+    外部机制不在本函数的覆盖范围内。
+    """
     out = str(text or "")
     for secret in secrets:
         s = str(secret or "").strip()
@@ -116,7 +120,12 @@ def _repo_parts(repo: str, provider: str) -> tuple[str, str]:
 
 
 def push_url(cfg: dict[str, Any], token: str) -> str:
-    """一次性 HTTPS 推送 URL：不写进 .git/config，推完即弃。"""
+    """一次性 HTTPS 推送 URL：本模块不显式配置 remote，推完即弃。
+
+    「不显式配置」不等于「绝不落盘」：继承的 git credential helper、
+    ``GIT_TRACE*`` / ``GIT_TRACE_CURL`` 等机制仍可能记录 URL，token 也会作为
+    子进程参数短暂可见。隔离策略见 docs/remote-sync.md。
+    """
     spec = PROVIDERS[cfg["provider"]]
     host, path = _repo_parts(cfg["repo"], cfg["provider"])
     user = quote(spec["user"], safe="")
@@ -251,6 +260,18 @@ def _mirror_dir(cfg: dict[str, Any], root: Path) -> Path:
     return root / f"{cfg['provider']}-{safe[:40]}-{digest}"
 
 
+def _last_ok_sha(cfg: dict[str, Any]) -> str | None:
+    """上次成功推送的 sha（本地记账）。
+
+    镜像刻意不配置 remote，没法用 ``@{u}`` 判断已推送位置；用这份本地记录
+    区分「工作区干净且已推送」与「工作区干净但上次 push 失败留下未发送 commit」。
+    """
+    for rec in load_state().get("results") or []:
+        if isinstance(rec, dict) and rec.get("key") == cfg["key"] and rec.get("last_ok_sha"):
+            return str(rec["last_ok_sha"])
+    return None
+
+
 def _sync_one(
     cfg: dict[str, Any], root: Path, members: list[tuple[Path, str]], day: str, now: datetime
 ) -> tuple[dict[str, Any], str | None]:
@@ -300,20 +321,30 @@ def _sync_one(
         rc, out = _git(["status", "--porcelain"], mirror)
         if rc != 0:
             return fail(f"git status 失败：{out}")
-        if not out.strip():
+
+        if out.strip():
+            # 工作区脏：有新内容，先落一个本地 commit。
+            rc, out = _git(["commit", "-m", f"remote sync {day}"], mirror)
+            if rc != 0:
+                return fail(f"git commit 失败：{out}")
             rc2, sha = _git(["rev-parse", "HEAD"], mirror)
-            result.update(status="skipped", sha=(sha.strip() if rc2 == 0 else None))
-            return result, None  # 内容没变：不 commit、不 push，也不吵
+            if rc2 != 0 or not sha.strip():
+                return fail(f"git rev-parse 失败：{sha or out}")
+            result["sha"] = sha.strip()
+        else:
+            # 工作区干净不代表已推送：上次 push 失败会留下未发送的 commit。
+            # 与本地记账的成功 sha 比对；不一致就独立重试 push，不重复 commit。
+            rc2, sha = _git(["rev-parse", "HEAD"], mirror)
+            if rc2 != 0 or not sha.strip():
+                result.update(status="skipped", sha=None)
+                return result, None
+            result["sha"] = sha.strip()
+            if sha.strip() == _last_ok_sha(cfg):
+                result.update(status="skipped")
+                return result, None  # 内容没变且已推送：不 commit、不 push，也不吵
 
-        rc, out = _git(["commit", "-m", f"remote sync {day}"], mirror)
-        if rc != 0:
-            return fail(f"git commit 失败：{out}")
-        rc2, sha = _git(["rev-parse", "HEAD"], mirror)
-        if rc2 != 0 or not sha.strip():
-            return fail(f"git rev-parse 失败：{sha or out}")
-        result["sha"] = sha.strip()
-
-        # 一次性 URL：不 git remote add，token 不落到 .git/config。
+        # 一次性 URL：不显式 git remote add；不承诺 token 不会被继承的
+        # credential helper / git tracing 等机制留存（见 docs/remote-sync.md）。
         rc, out = _git(["push", push_url(cfg, token), f"HEAD:refs/heads/{cfg['branch']}"], mirror)
         if rc != 0:
             return fail(f"推送失败：{out}")

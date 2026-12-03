@@ -33,11 +33,19 @@ STATE = "state/.remote-sync-last.json"
 class FakeGit:
     """记录每次调用的可控 git 壳；默认「有变化、推送成功」。"""
 
-    def __init__(self, *, dirty: bool = True, fail_push: str | None = None, push_output: str = ""):
+    def __init__(
+        self,
+        *,
+        dirty: bool = True,
+        fail_push: str | None = None,
+        push_output: str = "",
+        sha: str = "deadbeef1234",
+    ):
         self.calls: list[tuple[list[str], Path]] = []
         self.dirty = dirty
         self.fail_push = fail_push
         self.push_output = push_output
+        self.sha = sha
 
     def __call__(self, args: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str]:
         self.calls.append((list(args), Path(cwd)))
@@ -48,7 +56,7 @@ class FakeGit:
         if op == "status":
             return 0, "M  archive/rules/routines.json" if self.dirty else ""
         if op == "rev-parse":
-            return 0, "deadbeef1234\n"
+            return 0, f"{self.sha}\n"
         if op == "--version":
             return 0, "git version test"
         return 0, ""
@@ -273,6 +281,60 @@ class RemoteSyncCase(unittest.TestCase):
         self.assertEqual(self.state()["results"][0]["status"], "skipped")
         self.assertFalse([c for c in second.calls if c[0][0] == "push"], "没变化就不该再 push")
         self.assertEqual(self.state()["results"][0]["last_ok_at"], NOW.isoformat(timespec="seconds"))
+
+    def test_failed_push_is_retried_when_content_unchanged(self):
+        """push 失败后工作区变干净：必须重试未发送的 commit，成功后才恢复幂等跳过。"""
+        self.cfg([{"provider": "github", "repo": "me/priv"}])
+        os.environ["GITHUB_TOKEN"] = "TOK"
+        sha = "unsent1234"
+
+        first = FakeGit(dirty=True, fail_push="me/priv", push_output="network down", sha=sha)
+        with mock.patch.object(rs, "_git", first):
+            errors = rs.sync_all(NOW)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertEqual(self.state()["results"][0]["status"], "failed")
+        self.assertEqual(self.state()["results"][0]["sha"], sha)
+        self.assertIsNone(self.state()["results"][0]["last_ok_sha"])
+
+        second = FakeGit(dirty=False, sha=sha)
+        with mock.patch.object(rs, "_git", second):
+            self.assertEqual(rs.sync_all(NOW), [])
+        pushes = [c for c in second.calls if c[0][0] == "push"]
+        self.assertEqual(len(pushes), 1, "内容没变也必须重试未推送的 commit")
+        self.assertEqual([c for c in second.calls if c[0][0] == "commit"], [], "不该重复 commit")
+        rec = self.state()["results"][0]
+        self.assertEqual(rec["status"], "ok")
+        self.assertEqual(rec["last_ok_sha"], sha)
+
+        third = FakeGit(dirty=False, sha=sha)
+        with mock.patch.object(rs, "_git", third):
+            self.assertEqual(rs.sync_all(NOW), [])
+        self.assertEqual([c for c in third.calls if c[0][0] == "push"], [], "成功后应恢复跳过")
+        self.assertEqual(self.state()["results"][0]["status"], "skipped")
+
+    def test_retry_compares_head_with_older_last_ok_sha(self):
+        """即使有过成功推送，HEAD 仍领先于记账 sha 的未推送 commit 也必须重试。"""
+        self.cfg([{"provider": "github", "repo": "me/priv"}])
+        os.environ["GITHUB_TOKEN"] = "TOK"
+        rs.write_state(
+            {
+                "at": NOW.isoformat(timespec="seconds"),
+                "results": [
+                    {
+                        "key": "github:me/priv",
+                        "provider": "github",
+                        "repo": "me/priv",
+                        "status": "failed",
+                        "last_ok_sha": "older1234",
+                    }
+                ],
+            }
+        )
+        fake = FakeGit(dirty=False, sha="newer5678")
+        with mock.patch.object(rs, "_git", fake):
+            self.assertEqual(rs.sync_all(NOW), [])
+        self.assertEqual(len([c for c in fake.calls if c[0][0] == "push"]), 1)
+        self.assertEqual(self.state()["results"][0]["last_ok_sha"], "newer5678")
 
     def test_provider_filter_and_status(self):
         self.cfg(
