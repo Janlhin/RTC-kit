@@ -190,9 +190,7 @@ class AckTextRescheduleCase(unittest.TestCase):
         self.assertEqual(self.state()["rev"], rev_before)
 
     def test_explicit_snooze_overrides_text_detection(self):
-        rc, _, err = self.cli(
-            "ack", "--snooze", "15", "--text", "推迟半小时", now=ACK_NOW
-        )
+        rc, _, err = self.cli("ack", "--snooze", "15", "--text", "推迟半小时", now=ACK_NOW)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.window("wake")["snoozeStep"], 15)
 
