@@ -4489,13 +4489,14 @@ def main(argv: list[str] | None = None) -> int:
     sst.set_defaults(func=brief.cmd_stats)
 
     ss = sub.add_parser("status")
-    ss.add_argument("--json", action="store_true")
-    ss.add_argument("--now", help="按指定时刻作答（测试与回溯用；缺省取本机时钟）")
-    ss.add_argument(
+    ssm = ss.add_mutually_exclusive_group()
+    ssm.add_argument("--json", action="store_true")
+    ssm.add_argument(
         "--context",
         action="store_true",
         help="只打印每轮注入模型上下文的权威时间块（issue #143：禁止从历史推断时间）",
     )
+    ss.add_argument("--now", help="按指定时刻作答（测试与回溯用；缺省取本机时钟）")
     ss.set_defaults(func=brief.cmd_status)
 
     sl = sub.add_parser("list", help="L2 行程本查询：事件 + 旧窗口（只读）")

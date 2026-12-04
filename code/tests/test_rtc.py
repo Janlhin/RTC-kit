@@ -6318,6 +6318,12 @@ class TestNowContext(RtcCase):
         after = (self.ws / "state" / "alarms.json").read_text(encoding="utf-8")
         self.assertEqual(before, after, "每轮都要跑的命令，绝不能写账本")
 
+    def test_context_and_json_are_mutually_exclusive(self):
+        rc, out, err = self.cli("status", "--context", "--json", now="2026-12-05T09:00:00+08:00")
+        self.assertEqual(rc, 2, "两种输出格式同时给必须由 argparse 拒绝，不能按参数出现顺序静默取其一")
+        self.assertIn("not allowed with", err)
+        self.assertNotIn("[RTC 时间]", out, "拒绝时不该已经打印了注入块")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
