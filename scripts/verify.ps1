@@ -97,7 +97,7 @@ try {
             $env:COVERAGE_PROCESS_START = Join-Path $PSScriptRoot 'coverage.rc'
             $env:PYTHONPATH = $PSScriptRoot
             & $py -m coverage erase
-            & $py -m coverage run -m unittest discover -s code/tests -p 'test_*.py'
+            & $py -m coverage run -m unittest discover -s code/tests -p 'test_*.py' -v
             if ($LASTEXITCODE -ne 0) { return }
             & $py -m coverage combine
             & $py -m coverage report
