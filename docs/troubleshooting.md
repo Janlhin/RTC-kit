@@ -538,12 +538,20 @@ copy state\backups\tasks.20261117-153829.md tasks.md
 仓库提供一个**只读**检查脚本 `tools/check-heartbeat.ps1`，本身不调度、不修复、不写状态：
 
 ```powershell
-pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace <WORKSPACE_DIR>
+pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace {{WORKSPACE_DIR}}
 # 自定义过期阈值（默认 24 小时）
-pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace <WORKSPACE_DIR> -MaxAgeHours 12
+pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace {{WORKSPACE_DIR}} -MaxAgeHours 12
 # 自定义未来时钟容差（默认 15 分钟）
-pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace <WORKSPACE_DIR> -MaxFutureMinutes 5
+pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace {{WORKSPACE_DIR}} -MaxFutureMinutes 5
 ```
+
+手动核对时也可以直接读心跳文件：
+
+```powershell
+Get-Content {{WORKSPACE_DIR}}\state\heartbeat.json -Raw
+```
+
+`lastOkAt`（兼容旧字段 `at`）才是判定证据；`attemptAt` 只说明 due 被唤起过，看门狗不拿它当健康证据。
 
 `-MaxAgeHours` 必须是有限非负数；传 `NaN` / `Infinity` / 负数会被直接拒绝并退 1，不会被当成“永远健康”。
 `lastOkAt` 比当前时间还未来时，脚本不会把它算成“年龄为负所以健康”：超出来 `-MaxFutureMinutes` 容差就报异常，先核对宿主机时钟。
@@ -555,12 +563,23 @@ pwsh -NoLogo -NoProfile -File tools/check-heartbeat.ps1 -Workspace <WORKSPACE_DI
 | `0` | 健康：`lastOkAt` 在阈值之内且不在明显未来，stdout 一行状态与距今时长 |
 | `1` | 异常：心跳文件缺失 / 不是合法 JSON / 没有成功记录 / 时间戳不可解析 / 超过阈值 / 未来时间超容差 / 阈值参数非有限；stderr 一行诊断，含最后成功时间、距今多久与建议动作 |
 
-**为什么不在 RTC 内部起 cron**：看门狗必须与被看守对象错开宿主、错开调度器、错开投递渠道（三条至少错开两条），否则网关一停，看门狗跟着一起停，等于没看。脚本只负责给口径，载体由使用者自己部署：
+**为什么不在 RTC 内部起 cron**：看门狗必须与被看守对象错开宿主、错开调度器、错开投递渠道（三条至少错开两条），否则网关一停，看门狗跟着一起停，等于没看。脚本只负责给口径，载体由使用者自己部署，可选：
 
 - 另一台电脑 / NAS 上的系统计划任务，定时跑上面的命令，退出码非 0 就发邮件 / 短信；
 - 手机系统闹钟或提醒事项，固定时刻人工看一眼脚本输出；
+- 邮箱定时规则或定时邮件，到点唤起一次人工核对；
 - 第三方 uptime 监控（能读本机文件或调本地命令的方案）。
 
-**看门狗自身的故障模式**：它也可能挂（计划任务被删、另一台机断电、提醒 App 没开）。所以告警渠道要留第二载体；脚本只读不写，挂了不会污染 RTC 的 `state/`，排查时先看载体本身是否还在跑。
+**落地步骤（照做即可）**：
+
+1. 在与 RTC 不同的设备上建一条定时任务，周期不超过 24 小时（建议每天早晚各一次）；
+2. 任务动作就是上面的 `check-heartbeat.ps1` 命令；退出码 `1` 时按载体渠道发一条告警，附上 stderr 诊断；
+3. 连续两次检查都正常后，再撤掉人工每日目视；
+4. 部署时把 `{{WORKSPACE_DIR}}` 换成真实工作区路径；仓库文档与脚本里一律保留占位符，不写个人目录。
+
+**看门狗自身的故障模式（它挂了谁提醒）**：看门狗也可能挂——计划任务被删、另一台机断电、提醒 App 没开、邮箱规则被停用。RTC 这一侧**看不见**看门狗的死活，也不能让 RTC 反过来盯看门狗（那又回到共用宿主的老问题）。所以：
+
+- 告警渠道要留**第二载体**：第一条载体失效时，第二条还能响；两条载体之间也要尽量错开设备与渠道；
+- 定期（如每月）人工抽查一次任务本身是否还在跑。脚本只读不写，挂了不会污染 RTC 的 `state/`；排查时先看载体本身，再看心跳文件。
 
 **边界**：本脚本不覆盖「跑了但投递失败」（见 2.1）；不读 `attemptAt`；不做自动修复，发现异常只报不补。
