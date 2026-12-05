@@ -135,8 +135,11 @@ def _parse_byday(raw: str, freq: str) -> tuple[ByDay, ...]:
         weekday = _WEEKDAYS[wd_name]
         ordinal = int(ordinal_raw) if ordinal_raw else None
         if ordinal is not None:
-            if ordinal == 0 or not (-5 <= ordinal <= 5):
-                _fail(f"BYDAY 序号越界：{token!r}（允许 -5..5，0 非法）")
+            # RFC 5545：MONTHLY 的序号是「当月第 n 个」（±5），YEARLY 是
+            # 「当年第 n 个」（±53）。都按 FREQ 区分，别互相借用。
+            limit = 53 if freq == "YEARLY" else 5
+            if ordinal == 0 or not (-limit <= ordinal <= limit):
+                _fail(f"BYDAY 序号越界：{token!r}（{freq} 允许 -{limit}..{limit}，0 非法）")
             if freq in ("DAILY", "WEEKLY"):
                 _fail(f"BYDAY 序号前缀 {token!r} 只在 MONTHLY/YEARLY 下有效")
         if weekday in seen:
@@ -262,6 +265,40 @@ def _nth_weekday(year: int, month: int, weekday: int, ordinal: int) -> int | Non
         return None
     index = ordinal - 1 if ordinal > 0 else len(occurrences) + ordinal
     return occurrences[index] if 0 <= index < len(occurrences) else None
+
+
+def _nth_weekday_of_year(year: int, weekday: int, ordinal: int) -> date | None:
+    """当年第 ordinal 个周几；ordinal 正 = 从头数，负 = 从尾数；不存在返回 None。"""
+    days = (date(year, 12, 31) - date(year, 1, 1)).days + 1
+    occurrences = [
+        date(year, 1, 1) + timedelta(days=offset)
+        for offset in range(days)
+        if (date(year, 1, 1) + timedelta(days=offset)).weekday() == weekday
+    ]
+    index = ordinal - 1 if ordinal > 0 else len(occurrences) + ordinal
+    return occurrences[index] if 0 <= index < len(occurrences) else None
+
+
+def _year_candidates(year: int, rrule: Rrule) -> list[date]:
+    """YEARLY + 无 BYMONTH 时的全年候选日（RFC：BYDAY 在整年里数）。"""
+    days: set[date] = set()
+    for spec in rrule.byday:
+        if spec.ordinal is None:
+            cursor = date(year, 1, 1)
+            while cursor.year == year:
+                if cursor.weekday() == spec.weekday:
+                    days.add(cursor)
+                cursor += timedelta(days=1)
+        else:
+            found = _nth_weekday_of_year(year, spec.weekday, spec.ordinal)
+            if found is not None:
+                days.add(found)
+
+    if rrule.bymonthday:
+        days = {d for d in days if _monthday_match(d, rrule)}
+    if rrule.bymonth:
+        days = {d for d in days if d.month in rrule.bymonth}
+    return sorted(days)
 
 
 def _month_candidates(year: int, month: int, rrule: Rrule, dtstart: datetime) -> list[date]:
@@ -403,13 +440,20 @@ def _iter_dates(dtstart: datetime, rrule: Rrule) -> Iterator[date]:
 
     else:  # YEARLY
         year = start_date.year
-        months = rrule.bymonth or (dtstart.month,)
         while True:
             guard(year)
-            for month in months:
-                for candidate in _month_candidates(year, month, rrule, dtstart):
+            if rrule.byday and not rrule.bymonth:
+                # 无 BYMONTH 的 BYDAY 在整年里数：「每个周一」= 全年 52 个，
+                # 「第 20 个周一」= 当年第 20 个，而不是起始月的第 20 个。
+                for candidate in _year_candidates(year, rrule):
                     if candidate >= start_date:
                         yield candidate
+            else:
+                months = rrule.bymonth or (dtstart.month,)
+                for month in months:
+                    for candidate in _month_candidates(year, month, rrule, dtstart):
+                        if candidate >= start_date:
+                            yield candidate
             year += rrule.interval
 
 
