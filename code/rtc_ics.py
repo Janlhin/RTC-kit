@@ -866,7 +866,7 @@ def load_all_events_with_snapshot(workspace: Path) -> tuple[list[dict[str, Any]]
     with contextlib.ExitStack() as stack:
         for path in paths:
             stack.enter_context(core._exclusive_file_lock(path))
-        snapshot: CalendarSnapshot = {p.name: core.file_digest(p) for p in paths}
+        snapshot = calendar_snapshot(workspace)
         events = load_all_events(workspace)
     return events, snapshot
 

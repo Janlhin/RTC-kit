@@ -468,11 +468,12 @@ def apply_migration_to_ics(workspace: Path, backup_dir: Path, *, as_of: date | N
     backup = _backup_ics(workspace, backup_dir)
 
     projected, _meta = _project_to_ics(workspace, as_of or datetime.now().date())
-    by_uid: dict[str, dict[str, Any]] = {str(ev["uid"]): ev for ev in ics.load_all_events(workspace)}
+    existing, snapshot = ics.load_all_events_with_snapshot(workspace)
+    by_uid: dict[str, dict[str, Any]] = {str(ev["uid"]): ev for ev in existing}
     for ev in projected:
         by_uid[str(ev["uid"])] = ev
 
-    written = ics.write_events(workspace, list(by_uid.values()))
+    written = ics.write_events(workspace, list(by_uid.values()), expected_snapshot=snapshot)
     indexed = calindex.rebuild(workspace)
     shadow = rebuild_shadow_from_ics(workspace)
 
