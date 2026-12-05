@@ -516,6 +516,17 @@ def _check_window_policy(w: dict[str, Any]) -> None:
             )
 
 
+def _check_window_required(index: int, w: dict[str, Any]) -> None:
+    """窗口的必填字段：没有它们，排程连「这条窗口叫什么」都说不出来。"""
+    wid = w.get("id")
+    if not isinstance(wid, str) or not wid.strip():
+        raise Validation(f"alarmWindows[{index}] 缺 id（每条窗口都必须有稳定的英文 id）")
+    for key in ("start", "end"):
+        value = w.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise Validation(f"窗口 {wid} 缺 {key}（应为 HH:MM）")
+
+
 def _check_window_keys(index: int, w: object) -> None:
     """未知字段一律拒绝：它们不会被排程读取，写了等于没写，比漏响更难查。"""
     if not isinstance(w, dict):
@@ -590,6 +601,7 @@ def _validate_routine() -> dict[str, Any]:
         raise Validation(f"{ROUTINE} 的 alarmWindows 应是数组")
     for i, w in enumerate(routine["alarmWindows"]):
         _check_window_keys(i, w)
+        _check_window_required(i, w)
         _check_window_policy(w)
     return routine
 
@@ -1216,7 +1228,7 @@ def build_windows(
         items_def = w.get("checklist") or []
         review_day = countdown_review_day(w)
         is_review = bool(review_day) and day_iso == review_day
-        label = w.get("label", w["id"])
+        label = w.get("label") or w["id"]
         if is_review:
             label = f"{label}（复盘）"
         if due or items_def or is_review:
@@ -3428,6 +3440,43 @@ def _write_routine(routine: dict[str, Any], digest: str | None) -> str:
     return new_digest
 
 
+def _commit_routine_then_state(
+    prior_routine: dict[str, Any],
+    routine: dict[str, Any],
+    digest: str | None,
+    state: dict[str, Any],
+    state_rev: int,
+    *,
+    label: str,
+) -> int | None:
+    """两文件命令的提交顺序：先写时刻表，再写账本；账本冲突就把时刻表回滚。
+
+    时刻表和账本是两个文件，没有跨文件事务。先写账本再写时刻表的话，第二个
+    写失败会留下「今天已确认、但以后照常提醒」的半截状态，而用户只看到一句
+    「状态冲突」。这里按 postpone 的口径做补偿：任一步失败都回到执行前。
+    成功返回 None，失败返回退出码。
+    """
+    try:
+        post_digest = _write_routine(routine, digest)
+    except Conflict as e:
+        print(f"{label}: 时刻表冲突（{e}），本次修改未生效", file=sys.stderr)
+        return 2
+    try:
+        atomic_write(STATE, state, expected_rev=state_rev)
+    except Conflict as e:
+        try:
+            _write_routine(prior_routine, post_digest)
+        except (Conflict, Validation) as rollback_error:
+            print(
+                f"{label}: 状态冲突（{e}）；时刻表回滚失败（{rollback_error}），请检查 routines.json",
+                file=sys.stderr,
+            )
+            return 2
+        print(f"{label}: 状态冲突（{e}），本次修改未生效（时刻表已回滚）", file=sys.stderr)
+        return 2
+    return None
+
+
 # ---------------------------------------------------------------- 手改探测
 # 为什么要这个：技能里写着「绝不手改 routines.json」，但那是**文字约束**。
 # 弱模型会照着技能里给的 JSON 模板直接写文件（实机就这样把 4 个默认窗口
@@ -3579,8 +3628,11 @@ def cmd_set_time(args: argparse.Namespace) -> int:
         return 3
     end: time | None
     if args.end is None:
-        eh, em = (int(x) for x in w["end"].split(":"))
-        end = time(eh, em)
+        try:
+            end = _window_bounds(w)[1]
+        except Validation as e:
+            print(f"set-time: 现有窗口 {args.window} 的 end 读不出来：{e}", file=sys.stderr)
+            return 3
     else:
         end = parse_hhmm(args.end, "end")
         if end is None:
@@ -3999,32 +4051,18 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             None,
         )
     outcome = _mark_state(state, args.window, "cancelled", now, CANCELLED_REASON)
+    rev = None
     if outcome == "changed":
         # _mark_state 只在 state 存在时返回 changed
         assert state is not None
         rev = int(state["rev"])
         state["rev"] = rev + 1
-        try:
-            atomic_write(STATE, state, expected_rev=rev)
-        except Conflict as e:
-            print(f"cancel: 状态冲突（{e}）", file=sys.stderr)
-            return 2
-        _record_history(state, routine, kind="cancel", window=args.window, ts=now)
-        after_hit = next((x for x in state["windows"] if x.get("id") == args.window), None)
-        audit.record(
-            "cancel",
-            args.window,
-            actor=audit.ACTOR_USER,
-            source="cancel",
-            old={"window": prior_hit},
-            new=_audit_state_change(state, after_hit),
-            ts=now,
-        )
 
     # 安排本身的去留
     # 一次性窗口：取消 = 这件事不做了 → 彻底停用（它本来也只存在于某一天）
     # 有期限的安排（倒计时 / 有效期区间）：有效期截断到今天 → 以后不再生成
     # 无限期的周期窗口：没有「这件事」可取消，只取消今天这一次
+    prior_routine = deepcopy(routine)
     truncated = False
     if w.get("oneOff"):
         w["disabled"] = True
@@ -4042,8 +4080,40 @@ def cmd_cancel(args: argparse.Namespace) -> int:
             truncated = True
         else:
             truncated = True  # 已经到期的安排，截断后等于不再生成
-    if truncated:
+
+    wrote_state = False
+    if truncated and outcome == "changed":
+        assert rev is not None
+        assert state is not None
+        rc = _commit_routine_then_state(prior_routine, routine, digest, state, rev, label="cancel")
+        if rc is not None:
+            return rc
+        wrote_state = True
+    elif truncated:
         _write_routine(routine, digest)
+    elif outcome == "changed":
+        assert state is not None
+        try:
+            atomic_write(STATE, state, expected_rev=rev)
+        except Conflict as e:
+            print(f"cancel: 状态冲突（{e}）", file=sys.stderr)
+            return 2
+        wrote_state = True
+
+    if wrote_state:
+        assert state is not None
+        _record_history(state, routine, kind="cancel", window=args.window, ts=now)
+        after_hit = next((x for x in state["windows"] if x.get("id") == args.window), None)
+        audit.record(
+            "cancel",
+            args.window,
+            actor=audit.ACTOR_USER,
+            source="cancel",
+            old={"window": prior_hit},
+            new=_audit_state_change(state, after_hit),
+            ts=now,
+        )
+    if truncated:
         audit.record(
             "cancel",
             args.window,
@@ -4106,16 +4176,23 @@ def cmd_complete(args: argparse.Namespace) -> int:
             None,
         )
     outcome = _mark_state(state, args.window, "acked", now, args.text or "")
+    rev = None
     if outcome == "changed":
         # _mark_state 只在 state 存在时返回 changed
         assert state is not None
         rev = int(state["rev"])
         state["rev"] = rev + 1
-        try:
-            atomic_write(STATE, state, expected_rev=rev)
-        except Conflict as e:
-            print(f"complete: 状态冲突（{e}）", file=sys.stderr)
-            return 2
+
+    # 先落地「永久停用」的时刻表，再写今天已确认的账本；账本冲突时回滚时刻表，
+    # 不能出现「今天已确认但明天照常响」的半截状态。
+    prior_routine = deepcopy(routine)
+    w["disabled"] = True
+    if outcome == "changed":
+        assert rev is not None
+        assert state is not None
+        rc = _commit_routine_then_state(prior_routine, routine, digest, state, rev, label="complete")
+        if rc is not None:
+            return rc
         _record_history(
             state,
             routine,
@@ -4134,9 +4211,9 @@ def cmd_complete(args: argparse.Namespace) -> int:
             new=_audit_state_change(state, after_hit),
             ts=now,
         )
+    else:
+        _write_routine(routine, digest)
 
-    w["disabled"] = True
-    _write_routine(routine, digest)
     audit.record(
         "complete",
         args.window,
@@ -4188,16 +4265,21 @@ def cmd_disable(args: argparse.Namespace) -> int:
             None,
         )
     outcome = _mark_state(state, args.window, "cancelled", now, CANCELLED_REASON)
+    rev = None
     if outcome == "changed":
         # _mark_state 只在 state 存在时返回 changed
         assert state is not None
         rev = int(state["rev"])
         state["rev"] = rev + 1
-        try:
-            atomic_write(STATE, state, expected_rev=rev)
-        except Conflict as e:
-            print(f"disable: 状态冲突（{e}）", file=sys.stderr)
-            return 2
+
+    prior_routine = deepcopy(routine)
+    w["disabled"] = True
+    if outcome == "changed":
+        assert rev is not None
+        assert state is not None
+        rc = _commit_routine_then_state(prior_routine, routine, digest, state, rev, label="disable")
+        if rc is not None:
+            return rc
         _record_history(state, routine, kind="disable", window=args.window, ts=now)
         after_hit = next((x for x in state["windows"] if x.get("id") == args.window), None)
         audit.record(
@@ -4209,9 +4291,9 @@ def cmd_disable(args: argparse.Namespace) -> int:
             new=_audit_state_change(state, after_hit),
             ts=now,
         )
+    else:
+        _write_routine(routine, digest)
 
-    w["disabled"] = True
-    _write_routine(routine, digest)
     audit.record(
         "disable",
         args.window,

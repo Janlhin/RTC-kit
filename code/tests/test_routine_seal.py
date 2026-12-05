@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import io
 import json
 import unittest
 from unittest.mock import patch
@@ -88,6 +90,31 @@ class TestPostponeSeal(_SealCase):
         rc, _, err = self.cli("plan", now="2026-11-19T06:00:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertNotIn("被 RTC 之外的东西改过", err)
+
+
+class TestDisableTransaction(_SealCase):
+    """disable 同时改 routines 与账本：账本失败时，routines 必须退回原样。"""
+
+    def test_disable_rolls_back_routine_on_state_conflict(self):
+        rtc.set_workspace(self.ws)
+        before = json.loads(self.routine_file().read_text(encoding="utf-8"))
+        orig = rtc.atomic_write
+
+        def conflict(path, *a, **kw):
+            if path == rtc.STATE:
+                raise rtc.Conflict("injected: state changed concurrently")
+            return orig(path, *a, **kw)
+
+        err = io.StringIO()
+        with patch.object(rtc, "atomic_write", conflict), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_disable(argparse.Namespace(window="wake", now="2026-11-18T08:00:00+08:00"))
+        self.assertEqual(rc, 2)
+        self.assertIn("已回滚", err.getvalue())
+        self.assertEqual(
+            json.loads(self.routine_file().read_text(encoding="utf-8")), before, "disable 回滚不彻底"
+        )
+        self.assertNotIn("disabled", self.program_last()["alarmWindows"][0], "盖章底稿也要退回")
+        self.assert_sealed()
 
 
 class TestSetTimeSeal(_SealCase):
