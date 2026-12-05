@@ -503,7 +503,8 @@ def _backup_line(backup: dict[str, Any] | None) -> str:
     written = backup.get("written", 0)
     g = backup.get("git")
     if g is True:
-        git = "git 已推送"
+        # 老记录没有 gitRemote：按旧语义当已推送；新记录明确 False 才是本地镜像。
+        git = "git 已推送" if backup.get("gitRemote") is not False else "git 已提交"
     elif g is False:
         git = "git 未推送"
     else:

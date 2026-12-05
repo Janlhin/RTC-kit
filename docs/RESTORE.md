@@ -203,8 +203,8 @@ $HSCRIPTS = Join-Path $ROOT 'harness-scripts'
 $HSKILLS = Join-Path $ROOT 'harness-skills'
 New-Item -ItemType Directory -Force $WS,$TARGET,$RESTORE,$HSCRIPTS,$HSKILLS | Out-Null
 
-# 1. 安装器初始化工作区（脚本 / 技能重定向到临时目录）
-python install.py --workspace $WS --harness-scripts-dir $HSCRIPTS --harness-skills-dir $HSKILLS
+# 1. 安装器初始化工作区（脚本 / 技能重定向到临时目录；演练不启用默认 ICS/Git）
+python install.py --workspace $WS --harness-scripts-dir $HSCRIPTS --harness-skills-dir $HSKILLS --no-ics --no-git
 
 # 2. 备份目标先改成 <TARGET>：安装器默认会扫 D:/E: 等非源盘写进 rules/backup.json 的
 #    targets，不改的话第 3 步 plan 的自动备份会写到真机盘

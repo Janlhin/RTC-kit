@@ -18,10 +18,14 @@
   python install.py --workspace C:/path/to/rtc-workspace [--smoke] [--with-host]
                    [--harness-scripts-dir DIR] [--harness-skills-dir DIR]
                    [--code-src DIR] [--tz-offset "+08:00"]
-                   [--dry-run] [--force] [--setup-cron]
+                   [--dry-run] [--force] [--setup-cron] [--no-ics] [--no-git]
 
 说明：
   - 本脚本只用标准库，跨平台。
+  - 默认就开三层：本地多盘 zip、本地 Git 镜像（有第二块盘时）、calendar/*.ics；
+    首次 plan/due 时自动写 history.db / metrics.db。没有异地 Git 远端时只本地提交，
+    不会假装推送；要异地备份再往 rules/backup.json 的 git.remotes 里加地址。
+  - --no-ics / --no-git 可显式关掉对应默认层。
   - --dry-run 只打印将要做什么，不写任何文件。
   - --setup-cron 会尝试调用 "hermes cron create"；需要网关在跑且已配对渠道，
     默认不执行（只打印命令供手动运行）。
@@ -276,8 +280,103 @@ def backup_targets_for(workspace: Path) -> list[str]:
     return out
 
 
+def default_git_config(targets: list[str]) -> dict[str, Any] | None:
+    """默认 Git 层：在第一个备份盘里建一个本地镜像仓库。
+
+    这里只做本地镜像，不假装有异地远端：`remotes` 为空，`git_archive` 会
+    每天提交但不 push。要异地，用户再往 `remotes` 里加 GitHub/Gitee/自建地址；
+    没有第二块盘时不启用，避免把「同盘目录」说成备份。
+    """
+    if not targets:
+        return None
+    return {
+        "dir": str(Path(targets[0]) / "git-archive"),
+        "branch": "main",
+        "remotes": [],
+    }
+
+
+def backup_config_for(workspace: Path, no_git: bool = False) -> dict[str, Any]:
+    """安装器默认写的备份配置。默认把本地多盘和本地 Git 镜像都打开。"""
+    targets = backup_targets_for(workspace)
+    cfg: dict[str, Any] = {
+        "targets": targets,
+        "cloud": None,  # 可选异地层：云盘挂载目录，填了才启用
+        "nas": None,  # 可选异地层：NAS 挂载目录，填了才启用
+        "keep": 30,
+    }
+    git = None if no_git else default_git_config(targets)
+    if git:
+        cfg["git"] = git
+    return cfg
+
+
+def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False) -> list[str]:
+    """给已存在的 backup.json 补默认层，不覆盖用户已经写过的值。
+
+    老安装器生成的配置没有 `git` 段；重装时如果只「跳过已存在」，Git 层永远
+    不会自动打开。这里只补缺失键，用户写过的 targets / remotes / keep 一律不动。
+    """
+    path = workspace / "rules" / "backup.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    added: list[str] = []
+    if "targets" not in data:
+        data["targets"] = backup_targets_for(workspace)
+        added.append("targets")
+    if "keep" not in data:
+        data["keep"] = 30
+        added.append("keep")
+    if not no_git and "git" not in data:
+        git = default_git_config(data.get("targets") or [])
+        if git:
+            data["git"] = git
+            added.append("git")
+    if added and not dry_run:
+        _write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return added
+
+
+def enable_ics_default(workspace: Path, scripts_dir: Path, dry_run: bool, no_ics: bool = False) -> bool:
+    """默认把日历真相层迁到 `calendar/*.ics`；失败只告警，不挡安装。"""
+    if no_ics:
+        print("[install] 默认数据层：ICS 已按要求关闭（--no-ics）")
+        return False
+    calendar = workspace / "calendar"
+    if calendar.is_dir() and any(calendar.glob("*.ics")):
+        print("[install] 默认数据层：calendar/*.ics 已存在，跳过迁移")
+        return True
+    migrate = scripts_dir / "rtc_migrate.py"
+    cmd = [sys.executable or "python", str(migrate), "--workspace", str(workspace), "--to-ics", "--apply"]
+    if dry_run:
+        print("[install] 默认数据层：将执行 " + " ".join(cmd))
+        return True
+    if not migrate.is_file():
+        print(f"[install] 默认数据层：找不到 {migrate.name}，ICS 迁移跳过", file=sys.stderr)
+        return False
+    proc = _run_quiet(cmd)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        print(f"[install] 默认数据层：ICS 迁移失败（旧账本仍可用）：{tail}", file=sys.stderr)
+        return False
+    print("[install] 默认数据层：已启用 calendar/*.ics（旧账本保留，可回滚）")
+    return True
+
+
 def scaffold_workspace(
-    repo: Path, code_dir: Path, workspace: Path, dry_run: bool, force: bool = False
+    repo: Path,
+    code_dir: Path,
+    workspace: Path,
+    dry_run: bool,
+    force: bool = False,
+    no_git: bool = False,
 ) -> dict[str, str]:
     """搭工作区骨架。已存在的**用户文件**一律不覆盖（除非 force）。
 
@@ -288,16 +387,7 @@ def scaffold_workspace(
     """
     files = {
         "rules/routines.json": json.dumps(default_routine(), ensure_ascii=False, indent=2) + "\n",
-        "rules/backup.json": json.dumps(
-            {
-                "targets": backup_targets_for(workspace),
-                "cloud": None,  # 可选异地层：云盘挂载目录，填了才启用
-                "nas": None,  # 可选异地层：NAS 挂载目录，填了才启用
-                "keep": 30,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+        "rules/backup.json": json.dumps(backup_config_for(workspace, no_git), ensure_ascii=False, indent=2)
         + "\n",
         "errors.md": ERRORS_HEADER,
         "tasks.md": "# tasks.md — 今天要做什么\n\n## Today\n\n### 我\n\n"
@@ -477,6 +567,8 @@ def run(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace)
     dry_run = bool(getattr(args, "dry_run", False))
     force = bool(getattr(args, "force", False))
+    no_ics = bool(getattr(args, "no_ics", False))
+    no_git = bool(getattr(args, "no_git", False))
 
     # --tz-offset 会拼进 shell 命令；只接受 +HH:MM / -HH:MM，避免命令注入。
     tz_match = re.fullmatch(r"([+-])(\d{2}):(\d{2})", str(args.tz_offset))
@@ -533,7 +625,7 @@ def run(args: argparse.Namespace) -> int:
 
     # 3/5 工作区骨架
     print("\n[install] 3/5 搭工作区骨架")
-    scaffold = scaffold_workspace(repo, scripts_dir, workspace, dry_run, force)
+    scaffold = scaffold_workspace(repo, scripts_dir, workspace, dry_run, force, no_git)
     for rel in ("rules/routines.json", "rules/backup.json", "AGENTS.md", "tasks.md", "errors.md"):
         state = scaffold.get(rel, "?")
         label = {
@@ -543,15 +635,40 @@ def run(args: argparse.Namespace) -> int:
             "overwritten": "已覆盖（--force）",
         }.get(state, state)
         print(f"[install] {rel}: {label}")
-    if scaffold.get("rules/backup.json") == "created":
-        tgts = backup_targets_for(workspace)
+
+    layers_added = ensure_backup_defaults(workspace, dry_run, no_git)
+    if layers_added:
+        print(f"[install] 已存在的 backup.json 补默认层：{'、'.join(layers_added)}")
+
+    if scaffold.get("rules/backup.json") in ("created", "planned") or layers_added:
+        cfg: dict[str, Any] = backup_config_for(workspace, no_git)
+        cfg_path = workspace / "rules" / "backup.json"
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except (OSError, ValueError):
+                pass
+        tgts = cfg.get("targets") or []
         if tgts:
             print(f"[install] 每日备份目标：{'、'.join(tgts)}（每个盘留最近 30 份）")
         else:
             print(
-                "[install] 未找到第二块本地盘：每日备份暂不启用。"
+                "[install] 未找到第二块本地盘：本地 zip 暂不启用。"
                 "接一块盘后在 rules/backup.json 里的 targets 写上路径即可。"
             )
+        git_cfg = cfg.get("git")
+        if isinstance(git_cfg, dict) and git_cfg.get("dir"):
+            print(f"[install] 默认 Git 镜像：{git_cfg['dir']}（本地提交，未配异地远端）")
+        elif no_git:
+            print("[install] 默认 Git 镜像：已按要求关闭（--no-git）")
+        else:
+            print("[install] 默认 Git 镜像：未启用（没有第二块盘或配置为 null）")
+
+    ics_ready = enable_ics_default(workspace, scripts_dir, dry_run, no_ics)
+    if ics_ready:
+        print("[install] 默认数据层：SQL / history.db 会在首次 plan/due 时自动生成")
     if scaffold.get("rules/routines.json") == "created":
         print(
             "[install] 默认时刻表已就位：起床 08:10、早间 09:00、午间 12:00、晚间 19:00"
@@ -660,6 +777,8 @@ def main() -> int:
     ap.add_argument("--tz-offset", default=DEFAULT_OFFSET, help="工作区时区偏移，默认 +08:00")
     ap.add_argument("--dry-run", action="store_true", help="只打印，不写文件")
     ap.add_argument("--force", action="store_true", help="覆盖已存在的工作区文件（会丢用户数据，慎用）")
+    ap.add_argument("--no-ics", action="store_true", help="不默认迁移 calendar/*.ics（只保留旧账本）")
+    ap.add_argument("--no-git", action="store_true", help="不默认配置本地 Git 镜像")
     ap.add_argument("--with-host", action="store_true", help="把工作区登记成宿主项目（当前支持 Hermes）")
     ap.add_argument("--smoke", action="store_true", help="注入一条两分钟后的提醒并确认它真的触发了")
     ap.add_argument(

@@ -258,12 +258,21 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
         return written, existing, errors
 
 
-def record_mark(day: str, at: datetime, written: int, git: bool | None, errors: list[str]) -> None:
+def record_mark(
+    day: str,
+    at: datetime,
+    written: int,
+    git: bool | None,
+    errors: list[str],
+    *,
+    git_remote: bool | None = None,
+) -> None:
     """把「这次备份到底做了什么」落到 state/.backup-last.json。
 
     status 那一行读的就是这里，所以**手动 backup 也必须写**——否则用户 15:09 跑完，
     status 还在报凌晨那次，等于告诉他"没跑过"。
     `git` 用 None 表示"这一趟没碰 git"，和"推了但失败"要分开。
+    `git_remote` 用 False 表示"只提交到本地镜像，没配远端"；None 兼容老记录。
     """
     mark = core.WORKSPACE / BACKUP_MARK
     try:
@@ -275,6 +284,7 @@ def record_mark(day: str, at: datetime, written: int, git: bool | None, errors: 
                     "at": at.isoformat(timespec="seconds"),
                     "written": written,
                     "git": git,
+                    "gitRemote": git_remote,
                     "errors": errors,
                 },
                 ensure_ascii=False,
@@ -300,7 +310,9 @@ def daily_backup(now: datetime) -> list[str]:
         pass
 
     targets, keep = backup_config()
-    has_git = bool(git_archive_config())
+    git_cfg = git_archive_config()
+    has_git = bool(git_cfg)
+    git_remotes = git_remote_targets(git_cfg) if has_git else []
     # 远端同步是本文件之后新增的一层；本地导入避免与 rtc_core 的循环依赖。
     # 这一层出任何岔子都不能影响 zip / gitarchive，连判定顺序都不动。
     try:
@@ -328,7 +340,14 @@ def daily_backup(now: datetime) -> list[str]:
             remote_errors = [f"同步异常 {type(e).__name__}: {e}"]
         errors = list(errors) + [f"远端: {e}" for e in remote_errors]
 
-    record_mark(today, now, len(written) + len(existing), did_git if has_git else None, errors)
+    record_mark(
+        today,
+        now,
+        len(written) + len(existing),
+        did_git if has_git else None,
+        errors,
+        git_remote=bool(git_remotes) if has_git else None,
+    )
     if errors:
         return [f"⚠️ 备份部分失败：{'；'.join(errors[:3])}"]
     return []
@@ -403,8 +422,17 @@ def _git(args: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str]:
         return 127, f"git 调用失败：{e}"
 
 
+def git_remote_targets(g: dict[str, Any]) -> list[str]:
+    """从 git 段读出要推的远端；空列表 = 只做本地镜像，不 push。"""
+    if isinstance(g.get("remotes"), list):
+        return [str(x) for x in g["remotes"] if str(x).strip()]
+    if str(g.get("remote") or "").strip():
+        return [str(g["remote"]).strip()]
+    return []
+
+
 def git_archive(now: datetime) -> tuple[bool, list[str]]:
-    """把今天的档案复制进本地镜像仓库并推送到远端。
+    """把今天的档案复制进本地镜像仓库；有远端才 push。
 
     返回 (有没有做事, 错误行)。没有配置 / 没有变化 都算「没做事」，静默。
     """
@@ -414,12 +442,7 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
 
     repo = Path(g.get("dir") or (Path.home() / "RTC-archive"))
     branch = str(g.get("branch") or "main")
-    remotes: list[str] = []
-    if isinstance(g.get("remotes"), list):
-        remotes = [str(x) for x in g["remotes"] if str(x).strip()]
-    elif str(g.get("remote") or "").strip():
-        remotes = [str(g["remote"]).strip()]
-    remotes = remotes or ["origin"]
+    remotes = git_remote_targets(g)
 
     if _git(["--version"], Path.cwd())[0] != 0:
         return True, ["git 不可用：先装 git 再来（装好后重跑一次即自动补推）"]
@@ -521,5 +544,10 @@ def cmd_gitarchive(args: argparse.Namespace) -> int:
         print(f"gitarchive: {msg}", file=sys.stderr)
     if errors:
         return 3
-    print(f"gitarchive: {'已提交并推送' if did else '内容没变化，跳过'}")
+    if not did:
+        print("gitarchive: 内容没变化，跳过")
+    elif git_remote_targets(g):
+        print("gitarchive: 已提交并推送")
+    else:
+        print("gitarchive: 已提交到本地镜像（未配远端；要异地备份就在 git.remotes 里加地址）")
     return 0

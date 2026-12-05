@@ -290,12 +290,14 @@ hermes gateway restart   # 配置生效
 一年后想查"那天几点出门"就什么都查不到。所以每天 `rtc-plan` 会顺手备份一次。
 
 **存哪儿**：安装器会把除源盘以外的固定盘写成 `rules/backup.json` 的 `targets`（例如
-`D:\RTC-Backup`、`E:\RTC-Backup`）。没有 `rules/backup.json` 时程序**不会自己扫盘**，
-也不会备份——`status` 会显示「尚未备份」，手动 `backup` 会提示先用 `--to` 指定目录。
+`D:\RTC-Backup`、`E:\RTC-Backup`），并在第一个目标盘里建本地 Git 镜像
+`git-archive/`。没有 `rules/backup.json` 时程序**不会自己扫盘**，也不会备份——`status`
+会显示「尚未备份」，手动 `backup` 会提示先用 `--to` 指定目录。
 
 ```
 D:\RTC-Backup\RTC-20261116.zip
 E:\RTC-Backup\RTC-20261116.zip
+D:\RTC-Backup\git-archive\          # 默认本地 Git 镜像（按天提交）
 ```
 
 **里面装了什么**：`rules/routines.json`、`state/alarms.json`、`state/routine-seal.json`、
@@ -309,9 +311,10 @@ E:\RTC-Backup\RTC-20261116.zip
 - `state/audit.jsonl`：只追加的审计流。
 - `state/events.json`：P1/P2 事件影子账本（存在才收）。
 
-> **默认只开本地层**：安装器默认只写 `targets`（本机其它盘上的 zip）。`git` / `remotes`
-> 段和 `calendar/` 的 ICS 迁移都是**可选层**，要显式配置/执行；不要把架构图里的三层
-> 当成装完自动就有。
+> **默认开三层**：安装器默认写入本地多盘 `targets`、本地 Git 镜像 `git-archive/`，
+> 并执行一次 `calendar/*.ics` 迁移；`history.db` / `metrics.db` 在首次 `plan` / `due`
+> 时自动生成。没有第二块盘时本地 zip 与 Git 会跳过；Git 的**异地远端**仍要自己往
+> `git.remotes` 里加地址，默认只做本地提交，不冒充异地备份。
 
 > metrics 以前要手动跑 `rtc.py metrics sync`，现在 `plan` 每天顺手同步一次，
 > 所以「这周漏了几次」这类统计从第一天起就有数据。`.db` 是射频库，`.sql` 是它的文本版
