@@ -4491,9 +4491,9 @@ def _insert_daily_instances(lines: list[str], block: list[str]) -> list[str]:
     if sub is None:
         # Today 顶部建一个稳定的子区，避免混进 principal/assistant 分组。
         insert_at = start
-        prefix = ["\n", _TASKS_DAILY_SUBHEADING + "\n", "\n"]
-        suffix = ["\n"]
-        return lines[:insert_at] + prefix + block + suffix + lines[insert_at:]
+        lead = ["\n", _TASKS_DAILY_SUBHEADING + "\n", "\n"]
+        trail = ["\n"]
+        return lines[:insert_at] + lead + block + trail + lines[insert_at:]
     # 已有子区：插在它结束前（下一个 ### 或 Today 结束）。
     sub_end = end
     for i in range(sub + 1, end):
@@ -4501,13 +4501,13 @@ def _insert_daily_instances(lines: list[str], block: list[str]) -> list[str]:
             sub_end = i
             break
     insert_at = sub_end
-    prefix: list[str] = []
-    suffix = []
+    lead = []
+    trail = []
     if insert_at > 0 and lines[insert_at - 1].strip():
-        prefix = ["\n"]
+        lead = ["\n"]
     if insert_at < len(lines) and lines[insert_at].strip():
-        suffix = ["\n"]
-    return lines[:insert_at] + prefix + block + suffix + lines[insert_at:]
+        trail = ["\n"]
+    return lines[:insert_at] + lead + block + trail + lines[insert_at:]
 
 
 def cmd_tasks_prep(args: argparse.Namespace) -> int:
