@@ -226,5 +226,92 @@ class YearSplitCase(unittest.TestCase):
         self.assertEqual(ics.load_all_events(self.ws), [])
 
 
+class ConcurrentSnapshotCase(unittest.TestCase):
+    """#125：读全部 → 改 → 写回时，旧快照不得静默覆盖另一个写入者的事件。"""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="rtc-ics-cas-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.ws, ignore_errors=True)
+
+    def test_stale_snapshot_conflicts_and_keeps_other_writer(self):
+        ev_a = make_event(uid="aaaaaaaa-0000-4000-8000-000000000001@rtc-kit", summary="A 的事件")
+        ics.write_events(self.ws, [ev_a])
+
+        # A 读全部事件，并抓同一时刻的摘要作为回写基线。
+        a_events, a_snapshot = ics.load_all_events_with_snapshot(self.ws)
+        self.assertEqual(a_snapshot, {"2026.ics": ics.core.file_digest(ics.ics_path(self.ws, 2026))})
+
+        # B 在 A 之后提交：全量写回 A 的事件 + 自己的事件。
+        ev_b = make_event(uid="aaaaaaaa-0000-4000-8000-000000000002@rtc-kit", summary="B 的事件")
+        ics.write_events(self.ws, a_events + [ev_b])
+
+        # A 拿旧快照写回自己的修改 → 明确冲突，且一个字节都没落盘。
+        stale = [{**ev, "summary": "A 改过的"} if ev["uid"] == ev_a["uid"] else ev for ev in a_events]
+        with self.assertRaises(ics.IcsConflict):
+            ics.write_events(self.ws, stale, expected_snapshot=a_snapshot)
+
+        after = {ev["uid"]: ev for ev in ics.load_all_events(self.ws)}
+        self.assertEqual(set(after), {ev_a["uid"], ev_b["uid"]}, "B 的事件不得被旧快照吞掉")
+        self.assertEqual(after[ev_a["uid"]]["summary"], "A 的事件", "冲突时不得部分写入 A 的修改")
+
+        # A 重读后重试：双方事件都在，A 的修改才生效。
+        fresh, fresh_snapshot = ics.load_all_events_with_snapshot(self.ws)
+        retry = [{**ev, "summary": "A 改过的"} if ev["uid"] == ev_a["uid"] else ev for ev in fresh]
+        ics.write_events(self.ws, retry, expected_snapshot=fresh_snapshot)
+        final = {ev["uid"]: ev for ev in ics.load_all_events(self.ws)}
+        self.assertEqual(final[ev_a["uid"]]["summary"], "A 改过的")
+        self.assertEqual(final[ev_b["uid"]]["summary"], "B 的事件")
+
+    def test_conflict_on_one_year_writes_no_year(self):
+        ev_26 = make_event(
+            uid="bbbbbbbb-0000-4000-8000-000000000001@rtc-kit",
+            start="2026-05-01T09:00:00+08:00",
+            end="2026-05-01T09:30:00+08:00",
+        )
+        ev_27 = make_event(
+            uid="bbbbbbbb-0000-4000-8000-000000000002@rtc-kit",
+            start="2027-05-01T09:00:00+08:00",
+            end="2027-05-01T09:30:00+08:00",
+        )
+        ics.write_events(self.ws, [ev_26, ev_27])
+        a_events, a_snapshot = ics.load_all_events_with_snapshot(self.ws)
+
+        # B 只改 2027：A 的快照对 2026 仍「看着没变」，对 2027 已过期。
+        ev_b27 = make_event(
+            uid="bbbbbbbb-0000-4000-8000-000000000003@rtc-kit",
+            start="2027-06-01T09:00:00+08:00",
+            end="2027-06-01T09:30:00+08:00",
+        )
+        ics.write_events(self.ws, a_events + [ev_b27])
+        after_b = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
+
+        with self.assertRaises(ics.IcsConflict):
+            ics.write_events(self.ws, a_events, expected_snapshot=a_snapshot)
+
+        now = {p.name: p.read_bytes() for p in ics.calendar_dir(self.ws).glob("*.ics")}
+        self.assertEqual(now, after_b, "跨年任一年冲突时不得先写另一年")
+
+    def test_legacy_write_without_snapshot_still_replaces_year(self):
+        """没传 expected_snapshot 的老调用方保持整年覆盖语义。"""
+        old = make_event(uid="cccccccc-0000-4000-8000-000000000001@rtc-kit")
+        new = make_event(uid="cccccccc-0000-4000-8000-000000000002@rtc-kit")
+        ics.write_events(self.ws, [old])
+        ics.write_events(self.ws, [new])
+        self.assertEqual([ev["uid"] for ev in ics.load_all_events(self.ws)], [new["uid"]])
+
+    def test_new_file_since_snapshot_is_detected(self):
+        """快照里缺失的年份后来出现，也必须当作冲突，不能当空文件覆盖。"""
+        snapshot = ics.calendar_snapshot(self.ws)
+        self.assertEqual(snapshot, {})
+        ev_b = make_event(uid="dddddddd-0000-4000-8000-000000000001@rtc-kit")
+        ics.write_events(self.ws, [ev_b])
+        ev_a = make_event(uid="dddddddd-0000-4000-8000-000000000002@rtc-kit")
+        with self.assertRaises(ics.IcsConflict):
+            ics.write_events(self.ws, [ev_a], expected_snapshot=snapshot)
+        self.assertEqual([e["uid"] for e in ics.load_all_events(self.ws)], [ev_b["uid"]])
+
+
 if __name__ == "__main__":
     unittest.main()
