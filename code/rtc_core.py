@@ -479,6 +479,7 @@ _WINDOW_KEYS = frozenset(
         "label",
         "oneOff",
         "preRemind",
+        "repeatGroup",
         "seq",
         "skipDates",
         "start",
@@ -1167,6 +1168,23 @@ def _check_window_arithmetic(w: dict[str, Any]) -> None:
         interval = int(w["intervalMin"])
     except (KeyError, ValueError, TypeError) as e:
         raise Validation(f"intervalMin 格式不对（{e}）") from e
+    if interval <= 0:
+        raise Validation(f"intervalMin 必须是正整数，当前是 {interval}")
+    if w.get("repeatGroup"):
+        # 组提醒：次数是显式预算（--repeat N），不按 start/end 跨度反推；
+        # 这里只校验 N 次 × 间隔 M 分钟排得进窗口跨度。
+        try:
+            fires = int(w["expectFires"])
+        except (KeyError, ValueError, TypeError) as e:
+            raise Validation(f"expectFires 格式不对（{e}）") from e
+        if fires < 1:
+            raise Validation("repeatGroup 窗口 expectFires 必须是 ≥1 的整数")
+        span = (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
+        if (fires - 1) * interval > span:
+            raise Validation(
+                f"repeatGroup 窗口 {fires} 次 × 间隔 {interval} 分钟排不进 {span} 分钟的窗口跨度"
+            )
+        return
     exp = expect_fires(start, end, interval)
     if w.get("expectFires") and int(w["expectFires"]) != exp:
         raise Validation(f"expectFires={w['expectFires']} 与算术值 {exp} 不符")
@@ -1254,7 +1272,10 @@ def build_windows(
         label = w.get("label") or w["id"]
         if is_review:
             label = f"{label}（复盘）"
-        if due or is_review:
+        if w.get("repeatGroup"):
+            # 组提醒：响铃次数是显式预算（--repeat N），不按 start/end 跨度反推。
+            exp = int(w["expectFires"])
+        elif due or is_review:
             # 倒计时 / 复盘：每天只提醒一次。
             # 倒计时的剩余天数由代码算，不该每 5 分钟响。
             exp = 1
@@ -2761,6 +2782,34 @@ def _due_eval(
 # ---------------------------------------------------------------- 确认
 
 
+def _ack_auto_pick(cands: list[dict[str, Any]]) -> dict[str, Any]:
+    """省略 ``--window`` 时自动挑一个可确认窗口（#154）。
+
+    优先级：正在响（``ringing``）> 其余候选；同层内最近触发过的优先
+    （``lastFiredAt`` 最新），从未触发过的按 ``start`` 最近。旧实现按
+    ``start`` 最早挑，会把几小时前的 missed 窗口压过刚响过的那条。
+    """
+    ringing = [w for w in cands if w["state"] == "ringing"]
+    pool = ringing or cands
+
+    def fired_at(w: dict[str, Any]) -> datetime | None:
+        raw = w.get("lastFiredAt")
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(str(raw))
+        except ValueError:
+            return None
+
+    def rank(w: dict[str, Any]) -> tuple[int, datetime, str]:
+        fired = fired_at(w)
+        if fired is not None:
+            return (1, fired, str(w["start"]))
+        return (0, datetime.fromisoformat(str(w["start"])), str(w["start"]))
+
+    return sorted(pool, key=rank, reverse=True)[0]
+
+
 def cmd_ack(args: argparse.Namespace) -> int:
     routine = load_routine()
     tz = resolve_tz(routine)
@@ -2835,13 +2884,11 @@ def cmd_ack(args: argparse.Namespace) -> int:
         cands.append(w)
 
     if not cands:
-        print("ack: 没有匹配的窗口", file=sys.stderr)
+        print("ack: 现在没有在响的提醒", file=sys.stderr)
         return 4
 
-    # 优先确认当前在响/待响的窗口，避免把回复误绑到当天更早的 missed 窗口
-    active = [w for w in cands if w["state"] in {"pending", "ringing"}]
-    pool = active if active else cands
-    hit = sorted(pool, key=lambda w: w["start"])[0]
+    # 自动挑选：ringing 优先，其次最近触发过的；不再按 start 最早挑
+    hit = _ack_auto_pick(cands)
 
     # 幂等守卫：同一窗口 + 同一天 + 同一 --snooze 值已生效 → 无副作用，不再平移/投递/留痕
     if snooze_min is not None and int(hit.get("snoozeStep") or -1) == snooze_min:
@@ -3719,9 +3766,13 @@ def cmd_set_time(args: argparse.Namespace) -> int:
     if args.end is not None:
         w["end"] = args.end
 
-    # 窗口长度变化 -> 重算 expectFires（与 plan 的算术校验保持一致）
+    # 窗口长度变化 -> 重算 expectFires（与 plan 的算术校验保持一致）；
+    # 组提醒的次数是显式预算，改时刻不该按跨度反推覆盖掉。
     fixed_once = bool(
-        w.get("dueDate") or w.get("oneOff") or ((w.get("checklist") or []) and not _checklist_repeats(w))
+        w.get("dueDate")
+        or w.get("oneOff")
+        or w.get("repeatGroup")
+        or ((w.get("checklist") or []) and not _checklist_repeats(w))
     )
     if not fixed_once:
         w["expectFires"] = expect_fires(start, end, int(w["intervalMin"]))
@@ -3805,6 +3856,20 @@ def cmd_add_window(args: argparse.Namespace) -> int:
     if w.get("checklistRepeat") and not (w.get("checklist") or []):
         print("add-window: --checklist-repeat 必须同时给 --checklist", file=sys.stderr)
         return 3
+    repeat = getattr(args, "repeat", None)
+    if repeat is not None:
+        if repeat < 1:
+            print("add-window: --repeat 必须是 ≥1 的整数", file=sys.stderr)
+            return 3
+        if w.get("oneOff") or getattr(args, "oneoff", False):
+            print("add-window: --repeat 不能配 --oneoff（一次性窗口只响一次）", file=sys.stderr)
+            return 3
+        if w.get("checklist") or w.get("checklistRepeat"):
+            print("add-window: --repeat 暂不支持清单窗口（#147 清单分支），请二选一", file=sys.stderr)
+            return 3
+        if getattr(args, "date", None) is not None:
+            print("add-window: --repeat 不能配 --date（--date 只服务 --oneoff）", file=sys.stderr)
+            return 3
     if args.format is not None:
         if args.format == "none":
             w.pop("format", None)
@@ -3864,7 +3929,19 @@ def cmd_add_window(args: argparse.Namespace) -> int:
     fixed_once = bool(
         w.get("oneOff") or w.get("dueDate") or ((w.get("checklist") or []) and not _checklist_repeats(w))
     )
-    computed = 1 if fixed_once else expect_fires(start, end, interval)
+    if repeat is not None:
+        # 组提醒：次数是显式预算，间隔由 --interval 给；校验 N 次能排进窗口跨度。
+        span = (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
+        if (repeat - 1) * interval > span:
+            print(
+                f"add-window: --repeat {repeat} 次 × --interval {interval} 分钟排不进 {span} 分钟的窗口跨度",
+                file=sys.stderr,
+            )
+            return 3
+        w["repeatGroup"] = True
+        computed = repeat
+    else:
+        computed = 1 if fixed_once else expect_fires(start, end, interval)
     if args.expect_fires is not None and int(args.expect_fires) != computed:
         why = "一次性/倒计时/清单窗口固定为 1" if fixed_once else f"应为 {computed}"
         print(
@@ -4772,6 +4849,11 @@ def main(argv: list[str] | None = None) -> int:
     saw.add_argument("--start", help="起始时刻 HH:MM")
     saw.add_argument("--end", help="结束时刻 HH:MM")
     saw.add_argument("--interval", type=int, help="间隔分钟")
+    saw.add_argument(
+        "--repeat",
+        type=int,
+        help="组提醒：显式响铃次数 N（配 --interval M）；时刻表只存这一个窗口，ack 一次整组停",
+    )
     saw.add_argument(
         "--expect-fires",
         dest="expect_fires",

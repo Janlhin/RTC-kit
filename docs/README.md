@@ -11,6 +11,7 @@
 | 时区模型 | IANA 时区、旧固定偏移回退、DST 与双时区换算口径 | [timezone.md](timezone.md) |
 | NLU L0/L1 | 确定性中文时间解析：支持范围、不支持清单、歧义口径与依赖纪律 | [nlu-l0-l1.md](nlu-l0-l1.md) |
 | 渠道 adapter 抽象 | 可插拔渠道设计层、配置与 dry-run 验收、用户待定事项 | [channel-adapter.md](channel-adapter.md) |
+| 组提醒与 ack 挑选 | 联播窗口 `--repeat/--interval` 用法、停止口径与自动挑选优先级 | [repeat-windows.md](repeat-windows.md) |
 | 来源与许可边界 | 与上游项目的关系、许可结论 | [attribution.md](attribution.md) |
 
 ## 协作与故障处置
