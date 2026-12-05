@@ -289,6 +289,20 @@ def _project_to_ics(workspace: Path, as_of: date | None) -> tuple[list[dict[str,
     ledger = _ledger_index(state)
     tz_offset = str((routine or {}).get("tzOffset") or events.DEFAULT_OFFSET)
     tzid = str((routine or {}).get("timezone") or "").strip() or None
+    # 模板投影必须用同一个时区口径算瞬时：只拿到 IANA 名字不够，本机得能加载
+    # （Windows 默认没有 tzdata）。加载不了还硬挂 TZID，会把 09:00 算成 +08:00
+    # 的 09:00，再贴上纽约标签——整份迁移结果偏 13 小时。
+    effective_tzid = tzid if (tzid and events._load_zone(tzid) is not None) else None
+    if tzid and effective_tzid is None:
+        if not (routine or {}).get("tzOffset"):
+            raise ValueError(
+                f"时区 {tzid} 在这台机器上无法加载（缺 tzdata 或不是合法 IANA 名），"
+                "无法按该时区投影到 .ics；请先安装 tzdata，或在 routines.json 里显式配置 tzOffset"
+            )
+        print(
+            f"rtc_migrate: 时区 {tzid} 无法加载，按固定偏移 {tz_offset} 投影（不写 TZID）",
+            file=sys.stderr,
+        )
     ledger_date = str(state.get("planDate")) if state and state.get("planDate") else None
     ref_day = as_of or datetime.now().date()
     existing = _existing_alias_index(workspace)
@@ -310,12 +324,12 @@ def _project_to_ics(workspace: Path, as_of: date | None) -> tuple[list[dict[str,
             ledger.get(old_id),
             as_of=ref_day,
             tz_offset=tz_offset,
+            tzid=effective_tzid,
             ledger_date=ledger_date,
             existing_uid=existing_uid,
         )
         ev["summary"] = str(w.get("label") or ev["uid"])
-        if tzid:
-            ev["tzid"] = tzid
+        ev["tzid"] = effective_tzid
         projected.append(ev)
 
     unmatched = sorted(set(ledger) - routine_ids)

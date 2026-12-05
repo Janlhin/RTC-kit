@@ -478,6 +478,19 @@ def run(args: argparse.Namespace) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     force = bool(getattr(args, "force", False))
 
+    # --tz-offset 会拼进 shell 命令；只接受 +HH:MM / -HH:MM，避免命令注入。
+    tz_match = re.fullmatch(r"([+-])(\d{2}):(\d{2})", str(args.tz_offset))
+    if tz_match:
+        tz_hour, tz_minute = int(tz_match.group(2)), int(tz_match.group(3))
+    else:
+        tz_hour = tz_minute = -1
+    if not tz_match or tz_hour > 14 or tz_minute > 59 or (tz_hour == 14 and tz_minute):
+        print(
+            f"[install] --tz-offset 应为 +HH:MM 或 -HH:MM（最大 ±14:00），收到 {args.tz_offset!r}",
+            file=sys.stderr,
+        )
+        return 3
+
     print(f"[install] repo          = {repo}")
     print(f"[install] code_src       = {code_src}")
     print(f"[install] scripts_dir    = {scripts_dir}")
@@ -610,6 +623,12 @@ def run(args: argparse.Namespace) -> int:
 
     if getattr(args, "setup_cron", False) and not dry_run:
         for cmd in (cmd_plan, cmd_due, cmd_report):
+            if "<target>" in cmd:
+                print(
+                    "[install] 跳过含 <target> 占位的命令：先把投递目标替换成真实渠道，再手动执行",
+                    file=sys.stderr,
+                )
+                continue
             print(f"[install] 执行：{cmd}")
             rc = subprocess.run(cmd, shell=True).returncode
             if rc != 0:

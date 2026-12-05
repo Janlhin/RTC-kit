@@ -17,6 +17,21 @@ import rtc_history as history
 # ---------------------------------------------------------------- 历史日程查询
 
 
+def _read_snapshot(path: Path) -> dict[str, Any] | None:
+    """读每日快照；坏文件返回 None，不让一个坏文件毁掉整月查询。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("date") or not data.get("planKind"):
+        return None
+    data.setdefault("windows", [])
+    data.setdefault("results", {})
+    data.setdefault("rollcalls", [])
+    data.setdefault("weeklyChores", [])
+    return data
+
+
 def preview_schedule(
     routine: dict[str, Any], day_iso: str, errors: list[str] | None = None
 ) -> dict[str, Any] | None:
@@ -151,13 +166,28 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"schedule: 没有 {args.month} 的快照", file=sys.stderr)
             return 4
         snaps: list[dict[str, Any]] = []
+        broken: list[str] = []
+        readable = 0
         for f in files:
-            s = json.loads(f.read_text(encoding="utf-8"))
+            s = _read_snapshot(f)
+            if s is None:
+                broken.append(f.name)
+                continue
+            readable += 1
             if active:
                 s = _filter_snapshot(s, q, k)
                 if not s["windows"] and not s["results"]:
                     continue
             snaps.append(s)
+        if broken:
+            print(
+                f"schedule: 跳过 {len(broken)} 个损坏快照：{', '.join(broken[:5])}"
+                + (" ..." if len(broken) > 5 else ""),
+                file=sys.stderr,
+            )
+        if readable == 0:
+            print(f"schedule: {args.month} 没有可读的快照", file=sys.stderr)
+            return 4
         if args.json:
             print(json.dumps(snaps, ensure_ascii=False, indent=2))
             return 0
@@ -176,10 +206,12 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         print("用法：rtc.py schedule <YYYY-MM-DD> | --month YYYY-MM [--json]", file=sys.stderr)
         return 4
     path = core.SCHEDULE_DIR / f"{args.date}.json"
-    if path.exists():
-        s = json.loads(path.read_text(encoding="utf-8"))
+    s = _read_snapshot(path) if path.exists() else None
+    if s is not None:
         source = "快照"
     else:
+        if path.exists():
+            print(f"schedule: 快照 {path.name} 损坏，改按配置推算", file=sys.stderr)
         # 没有快照：该日期还没到（或那天没跑 plan）。按配置推算。
         errs: list[str] = []
         try:
@@ -310,9 +342,22 @@ def cmd_history(args: argparse.Namespace) -> int:
             return 4
         db_set = set(db_days)
         file_days = {}
+        broken: list[str] = []
         for f in files:
-            s = json.loads(f.read_text(encoding="utf-8"))
+            s = _read_snapshot(f)
+            if s is None:
+                broken.append(f.name)
+                continue
             file_days[s["date"]] = s
+        if broken:
+            print(
+                f"history: 跳过 {len(broken)} 个损坏快照：{', '.join(broken[:5])}"
+                + (" ..." if len(broken) > 5 else ""),
+                file=sys.stderr,
+            )
+        if not file_days and not db_set:
+            print(f"history: {args.month} 没有可读的快照或归档", file=sys.stderr)
+            return 4
         day_list = sorted(db_set | set(file_days))
         if args.json:
             out = []
@@ -356,8 +401,9 @@ def cmd_history(args: argparse.Namespace) -> int:
     res = history.results_for_day(args.date, q, k)
     path = core.SCHEDULE_DIR / f"{args.date}.json"
     if not res and (not active or not history.has_day(args.date)) and path.exists():
-        snap = json.loads(path.read_text(encoding="utf-8"))
-        res = _filter_snapshot_results(snap, q, k) if active else (snap.get("results") or {})
+        snap = _read_snapshot(path)
+        if snap is not None:
+            res = _filter_snapshot_results(snap, q, k) if active else (snap.get("results") or {})
     if not res:
         if active:
             if args.json:

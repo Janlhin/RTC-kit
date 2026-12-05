@@ -345,6 +345,36 @@ class TestBudget(unittest.TestCase):
         )
 
 
+class TestYearlyByDay(unittest.TestCase):
+    """FREQ=YEARLY 的 BYDAY 要按「全年」展开，不能退化成只匹配 1 月。"""
+
+    def _year(self, rule: str):
+        return expand_occurrences(
+            _dt(2026, 1, 1, 9, 0),
+            parse_rrule(rule),
+            _dt(2026, 1, 1),
+            _dt(2026, 12, 31),
+        )
+
+    def test_bare_byday_covers_whole_year(self):
+        out = self._year("FREQ=YEARLY;BYDAY=MO")
+        self.assertEqual(len(out), 52)
+        self.assertEqual(out[0].date().isoformat(), "2026-01-05")
+        self.assertEqual(out[-1].date().isoformat(), "2026-12-28")
+        self.assertTrue(all(o.weekday() == 0 for o in out))
+
+    def test_ordinal_byday_is_nth_weekday_of_year(self):
+        out = self._year("FREQ=YEARLY;BYDAY=20MO")
+        self.assertEqual([o.date().isoformat() for o in out], ["2026-05-18"])
+        out = self._year("FREQ=YEARLY;BYDAY=-1FR")
+        self.assertEqual([o.date().isoformat() for o in out], ["2026-12-25"])
+
+    def test_yearly_ordinal_upper_bound_is_53(self):
+        self.assertEqual(len(self._year("FREQ=YEARLY;BYDAY=53MO")), 0)
+        with self.assertRaises(RruleError):
+            parse_rrule("FREQ=YEARLY;BYDAY=54MO")
+
+
 class TestCrossYear(unittest.TestCase):
     def test_weekly_across_new_year_no_dup_no_gap(self):
         ds = _dt(2026, 12, 21, 9, 0)

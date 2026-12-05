@@ -125,6 +125,59 @@ class EscapingFoldingCase(unittest.TestCase):
         self.assertTrue(text.rstrip("\r\n").endswith("END:VCALENDAR"))
 
 
+class TimezoneSerializationCase(unittest.TestCase):
+    def test_dtstamp_always_utc_compact(self):
+        """DTSTAMP 必须是 RFC 5545 的 UTC 紧凑格式，不能带小数秒或 +08:00 偏移。"""
+        ev = make_event(dtstamp="2026-12-05T08:25:00.147658+08:00")
+        text = ics.render_calendar([ev], year=2026)
+        self.assertIn("DTSTAMP:20261205T002500Z", text)
+        self.assertNotIn("+08:00\r\n", text.split("DTSTAMP:", 1)[1].split("\r\n", 1)[0])
+        self.assertEqual(_parse_one(text)["dtstamp"], "20261205T002500Z")
+
+    def test_vtimezone_matches_real_dst_direction(self):
+        """南北半球的 STANDARD/DAYLIGHT 不能写反，偏移必须与真实切换一致。"""
+        try:
+            from zoneinfo import ZoneInfo
+
+            ZoneInfo("America/New_York")
+            ZoneInfo("Australia/Sydney")
+            ZoneInfo("Africa/Casablanca")
+        except Exception:  # pragma: no cover - 本机缺 tzdata 时跳过
+            self.skipTest("需要 tzdata 才能验证真实 DST 切换")
+
+        ny = "\n".join(ics._vtimezone_lines("America/New_York", 2026))
+        self.assertIn("BEGIN:DAYLIGHT", ny)
+        # 春季是 02:00 EST 跳到 03:00 EDT；DTSTART 必须写切换前的 02:00，
+        # 配合 TZOFFSETFROM:-0500 才是 07:00Z。写 03:00 会晚一小时。
+        self.assertIn("DTSTART:20260308T020000", ny)
+        self.assertIn("TZOFFSETFROM:-0500", ny)
+        self.assertIn("TZOFFSETTO:-0400", ny)
+        self.assertIn("RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU", ny)
+        self.assertIn("BEGIN:STANDARD", ny)
+        self.assertIn("DTSTART:20261101T020000", ny)
+        self.assertIn("RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU", ny)
+
+        syd = "\n".join(ics._vtimezone_lines("Australia/Sydney", 2026))
+        self.assertIn("BEGIN:STANDARD", syd)
+        self.assertIn("DTSTART:20260405T030000", syd)
+        self.assertIn("TZOFFSETFROM:+1100", syd)
+        self.assertIn("TZOFFSETTO:+1000", syd)
+        self.assertIn("BEGIN:DAYLIGHT", syd)
+        # 南半球春季同样是 02:00 AEST 跳到 03:00 AEDT。
+        self.assertIn("DTSTART:20261004T020000", syd)
+        self.assertIn("TZOFFSETFROM:+1000", syd)
+        self.assertIn("TZOFFSETTO:+1100", syd)
+
+        # 摩洛哥 1 月和 7 月都是 +01:00，但 2/3/9 月各有一次真实切换；
+        # 不能用「1 月 == 7 月」把它当成固定区。
+        mor = "\n".join(ics._vtimezone_lines("Africa/Casablanca", 2026))
+        self.assertIn("DTSTART:20260215T030000", mor)
+        self.assertIn("DTSTART:20260322T020000", mor)
+        self.assertIn("DTSTART:20260920T020000", mor)
+        self.assertNotIn("DTSTART:20260101T000000", mor, "摩洛哥被误判成固定 +01:00 时区")
+        self.assertGreaterEqual(mor.count("BEGIN:STANDARD") + mor.count("BEGIN:DAYLIGHT"), 3)
+
+
 class YearSplitCase(unittest.TestCase):
     def setUp(self):
         self.ws = Path(tempfile.mkdtemp(prefix="rtc-ics-year-"))

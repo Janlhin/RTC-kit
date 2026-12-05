@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import rtc_core as core
 import rtc_nlu
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -189,6 +190,9 @@ def main() -> int:
         }
     )
     routines.write_bytes((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    # 先盖章再跑 plan：否则 plan 会把我们刚写的文件当成「RTC 之外的人手改」，
+    # 每次新增提醒都多一条假告警 + 一份 handedit 备份。
+    seal_routine(ws, routines)
 
     proc = subprocess.run(
         [sys.executable, str(RT), "--workspace", str(ws), "plan", "--force"],
@@ -198,30 +202,31 @@ def main() -> int:
         errors="replace",
     )
     if proc.returncode != 0:
-        # 回滚配置写入，避免留下未生效的脏配置
+        # 回滚配置写入，避免留下未生效的脏配置；印章也要跟着退回旧内容。
         routines.write_bytes(raw)
+        seal_routine(ws, routines)
         print((proc.stderr or proc.stdout or "plan 失败").strip(), file=sys.stderr)
         return fail("plan --force 失败，已回滚 routines.json")
-
-    # 我们也是程序：写完立刻盖章，否则下一次 plan 会把刚加的提醒报成「有人手改」。
-    seal_routine(ws, routines)
 
     # 审计留痕：一次性窗口进时刻表。审计写失败不影响提醒本身（与盖章同一口径）。
     try:
         sys.path.insert(0, str(HERE))
         import rtc_audit as audit  # noqa: E402
-        import rtc_core as core  # noqa: E402
 
         core.set_workspace(ws)
         audit.record("add", wid, actor=audit.ACTOR_PROGRAM, source="once", new=windows[-1])
     except (OSError, ValueError, TypeError, ImportError):
         pass
 
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
     if proc.stderr.strip():
         print(proc.stderr.strip(), file=sys.stderr)
 
-    # plan --force 会重建当天状态。把旧窗口的运行时字段合并回来，
-    # 否则已送达/已确认的提醒会被复活成 pending（违反不复活 / 不误消）。
+    # plan --force 会重建当天状态。只有「同一天」才需要把旧窗口的运行时字段
+    # 合并回来，否则已送达/已确认的提醒会被复活成 pending（违反不复活 / 不误消）。
+    # 跨日时账本属于昨天：昨天的 acked/missed 绝不能盖到今天同名窗口上——
+    # 那会让今天所有日常提醒被静默吞掉（plan 自己已经在跨日时重建了状态）。
     if before and isinstance(before.get("windows"), list):
         runtime_keys = (
             "fireCount",
@@ -238,13 +243,21 @@ def main() -> int:
         old_by_id = {w.get("id"): w for w in before["windows"]}
         try:
             current = json.loads(state_path.read_bytes().decode("utf-8"))
-            for w in current.get("windows", []):
-                old = old_by_id.get(w.get("id"))
-                if old:
-                    for key in runtime_keys:
-                        if key in old:
-                            w[key] = old[key]
-            state_path.write_bytes((json.dumps(current, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            if before.get("planDate") == current.get("planDate"):
+                old_rev = int(current.get("rev", 0))
+                for w in current.get("windows", []):
+                    old = old_by_id.get(w.get("id"))
+                    # 一次性窗口换日期后 id 相同、ocid 不同，运行时状态不能串。
+                    if old and old.get("ocid") == w.get("ocid"):
+                        for key in runtime_keys:
+                            if key in old:
+                                w[key] = old[key]
+                current["rev"] = old_rev + 1
+                core.atomic_write(state_path, current, expected_rev=old_rev)
+            else:
+                print("提示：账本已跨日，今天的状态以本次重建为准，不合并昨天的确认。", file=sys.stderr)
+        except core.Conflict as exc:
+            print(f"警告：合并既有状态时账本被并发修改（{exc}），请检查 state/alarms.json", file=sys.stderr)
         except (OSError, ValueError) as exc:
             print(f"警告：合并既有状态失败（{exc}），请检查 state/alarms.json", file=sys.stderr)
 
