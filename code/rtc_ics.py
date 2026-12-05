@@ -26,9 +26,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -88,38 +89,105 @@ def _parse_aware(iso: str) -> datetime:
     return dt
 
 
-def _offset_hhmm(dt: datetime) -> str:
-    off = dt.utcoffset() or timedelta(0)
-    sign = "+" if off >= timedelta(0) else "-"
-    off = abs(off)
-    hh, mm = off.seconds // 3600, (off.seconds // 60) % 60
-    return f"{sign}{hh:02d}{mm:02d}"
+_WEEKDAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 
 
-def _obs_block(kind: str, dt: datetime) -> list[str]:
-    """一条 STANDARD/DAYLIGHT 观测记录（最小可归档形态：固定观测，不带 RRULE）。"""
-    off = _offset_hhmm(dt)
-    return [
+def _fmt_offset(off: timedelta) -> str:
+    total = int(off.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    total = abs(total)
+    return f"{sign}{total // 3600:02d}{(total % 3600) // 60:02d}"
+
+
+def _obs_block(
+    kind: str, dt: datetime, from_off: timedelta, to_off: timedelta, rrule: str | None = None
+) -> list[str]:
+    """一条 STANDARD/DAYLIGHT 观测记录；规律稳定时带 RRULE，客户端才能年复一年地算。"""
+    lines = [
         f"BEGIN:{kind}",
         f"DTSTART:{dt.strftime('%Y%m%dT%H%M%S')}",
-        f"TZOFFSETFROM:{off}",
-        f"TZOFFSETTO:{off}",
+        f"TZOFFSETFROM:{_fmt_offset(from_off)}",
+        f"TZOFFSETTO:{_fmt_offset(to_off)}",
         f"TZNAME:{dt.tzname() or ''}",
-        f"END:{kind}",
     ]
+    if rrule:
+        lines.append(f"RRULE:{rrule}")
+    lines.append(f"END:{kind}")
+    return lines
+
+
+def _transitions(zi: ZoneInfo, year: int) -> list[tuple[datetime, timedelta, timedelta]]:
+    """扫出某年的偏移切换点：(切换后的本地墙钟, 切换前偏移, 切换后偏移)。"""
+    start = datetime(year, 1, 1, 0, 0, tzinfo=zi)
+    prev_off = start.utcoffset() or timedelta(0)
+    out: list[tuple[datetime, timedelta, timedelta]] = []
+    hour = 0
+    while True:
+        hour += 1
+        dt = start + timedelta(hours=hour)
+        if dt.year != year:
+            break
+        off = dt.utcoffset() or timedelta(0)
+        if off != prev_off:
+            out.append((dt, prev_off, off))
+            prev_off = off
+    return out
+
+
+def _month_last_day(year: int, month: int) -> int:
+    return (date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)).day
+
+
+def _transition_ordinal(dt: datetime) -> int:
+    """切换日在该月是第几个同 weekday；落在最后一周就返回 -1（RFC 常用写法）。"""
+    last = _month_last_day(dt.year, dt.month)
+    ordinal = (dt.day - 1) // 7 + 1
+    return -1 if dt.day + 7 > last else ordinal
+
+
+def _rule_matches(dt: datetime, month: int, weekday: int, ordinal: int) -> bool:
+    if dt.month != month or dt.weekday() != weekday:
+        return False
+    if ordinal > 0:
+        return (dt.day - 1) // 7 + 1 == ordinal
+    return dt.day + 7 > _month_last_day(dt.year, dt.month)
 
 
 def _vtimezone_lines(tzname: str, year: int) -> list[str]:
-    """为某个 IANA 时区生成最小 VTIMEZONE 块：年初/年中两个采样点覆盖标准/夏令偏移。"""
+    """为某个 IANA 时区生成 VTIMEZONE 块。
+
+    用当年真实切换点，而不是 1 月/7 月两个死采样：南半球的标准/夏令标签
+    不会反，采样点之外的日期也不会被客户端猜错。规律稳定的切换（如美国
+    「11 月第 1 个周日」）带 RRULE；不稳定的时区退化成单年显式观测。
+    """
     zi = ZoneInfo(tzname)
-    std = datetime(year, 1, 1, 12, tzinfo=zi)
-    summ = datetime(year, 7, 1, 12, tzinfo=zi)
+    jan = datetime(year, 1, 15, 12, tzinfo=zi).utcoffset() or timedelta(0)
+    jul = datetime(year, 7, 15, 12, tzinfo=zi).utcoffset() or timedelta(0)
+    if jan == jul:
+        dt = datetime(year, 1, 1, 0, 0, tzinfo=zi)
+        return [
+            "BEGIN:VTIMEZONE",
+            f"TZID:{tzname}",
+            *_obs_block("STANDARD", dt, jan, jan),
+            "END:VTIMEZONE",
+        ]
+
+    std_off = min(jan, jul)
+    transitions = _transitions(zi, year)
+    next_transitions = _transitions(zi, year + 1)
     blocks: list[list[str]] = []
-    if std.utcoffset() == summ.utcoffset():
-        blocks.append(_obs_block("STANDARD", std))
-    else:
-        blocks.append(_obs_block("DAYLIGHT", summ))
-        blocks.append(_obs_block("STANDARD", std))
+    for dt, from_off, to_off in transitions:
+        kind = "STANDARD" if to_off == std_off else "DAYLIGHT"
+        ordinal = _transition_ordinal(dt)
+        rule = f"FREQ=YEARLY;BYMONTH={dt.month};BYDAY={ordinal}{_WEEKDAY_CODES[dt.weekday()]}"
+        # 只有下一年确实落在同一条规律上才写 RRULE，避免给摩洛哥这类
+        # 「每年日期都变」的时区编一条错误规则。
+        if not any(_rule_matches(nd, dt.month, dt.weekday(), ordinal) for nd, _, _ in next_transitions):
+            rule = ""
+        blocks.append(_obs_block(kind, dt, from_off, to_off, rule or None))
+    if not blocks:
+        dt = datetime(year, 1, 1, 0, 0, tzinfo=zi)
+        blocks.append(_obs_block("STANDARD", dt, jan, jan))
     return ["BEGIN:VTIMEZONE", f"TZID:{tzname}", *[x for b in blocks for x in b], "END:VTIMEZONE"]
 
 
@@ -152,7 +220,7 @@ def export_calendar(workspace: Path) -> str:
         "METHOD:PUBLISH",
         "X-WR-CALNAME:RTC 行程归档",
     ]
-    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     lines.append(f"DTSTAMP:{stamp}")
 
     windows = (state or {}).get("windows") or []
@@ -376,6 +444,28 @@ def _dt_prop(prefix: str, dt: datetime, tzid: str | None) -> tuple[str, str | No
     return f"{prefix}:{val}", None
 
 
+def _normalize_dtstamp(raw: Any) -> str:
+    """DTSTAMP 必须是 RFC 5545 的 UTC DATE-TIME（``YYYYMMDDTHHMMSSZ``）。
+
+    账本里可能存的是 ISO 8601（``2026-12-05T08:25:00.147658+08:00``），
+    原样写进 .ics 会被严格客户端当成非法值。这里统一转 UTC 压缩格式。
+    """
+    if isinstance(raw, str) and re.fullmatch(r"\d{8}T\d{6}Z", raw):
+        return raw
+    if raw:
+        try:
+            text = str(raw).strip()
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        except (TypeError, ValueError):
+            pass
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
 def _prop(name: str, value: str, params: dict[str, str] | None = None) -> str:
     if params:
         param_str = ";".join(f"{k}={v}" for k, v in params.items())
@@ -391,7 +481,7 @@ def event_to_vevent(event: dict[str, Any]) -> list[str]:
 
     lines = ["BEGIN:VEVENT"]
     lines.append(_prop("UID", str(event["uid"])))
-    dtstamp = str(event.get("dtstamp") or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"))
+    dtstamp = _normalize_dtstamp(event.get("dtstamp"))
     lines.append(_prop("DTSTAMP", dtstamp))
 
     start_line, used_tz = _dt_prop("DTSTART", start, tzid)
