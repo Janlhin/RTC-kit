@@ -15,6 +15,7 @@ import json
 import subprocess
 import sys
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,20 +52,21 @@ class TestOnceEntry(RtcCase):
         """成功路径：写 oneOff 窗口、跑 plan --force；不触发 due，响铃计数不涨。"""
         routine = base_routine()
         self.write_routine(routine)
-        rc, _, err = self.cli("plan", now="2026-11-18T06:00:00+08:00")
-        self.assertEqual(rc, 0, err)
-        before = self.window("wake")
 
         # 日历日以时刻表时区为准（plan 也按此时区出账）；不能用 runner 本地 date.today()，
         # 否则跨时区 / 日界时会被 plan 当成过期窗口剪掉。
         app_today = core.now_for(routine).date()
         today = app_today.isoformat()
+        rc, _, err = self.cli("plan", now=f"{today}T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        before = self.window("wake")
         wid = f"once-1500-{app_today.strftime('%Y%m%d')}"
         rc, out, err = self.run_once("15:00", "寄材料", "--ack", "知道了", "--date", today)
         self.assertEqual(rc, 0, err)
         self.assertIn("已登记", out)
         self.assertIn(wid, out)
         self.assertIn("不会手动触发 due", out, "入口必须声明不跑 due")
+        self.assertNotIn("被 RTC 之外", err, "程序自己写完又盖章，不该报成手改")
 
         window = next(w for w in self.routine_windows() if w["id"] == wid)
         self.assertTrue(window["oneOff"])
@@ -151,25 +153,46 @@ class TestOnceEntry(RtcCase):
 
     def test_rebuild_keeps_existing_runtime_fields(self):
         """plan --force 重建账本：旧窗口的计数 / 状态 / 确认时间要合并回来，不许复活成 pending。"""
-        self.write_routine(base_routine())
-        rc, _, err = self.cli("plan", now="2026-11-18T06:00:00+08:00")
+        routine = base_routine()
+        self.write_routine(routine)
+        today = core.now_for(routine).date().isoformat()
+        rc, _, err = self.cli("plan", now=f"{today}T06:00:00+08:00")
         self.assertEqual(rc, 0, err)
 
         state = self.state()
         for w in state["windows"]:
             w["fireCount"] = 2
             w["state"] = "ringing"
-            w["ackedAt"] = "2026-11-18T07:01:00+08:00"
+            w["ackedAt"] = f"{today}T07:01:00+08:00"
         (self.ws / "state" / "alarms.json").write_text(
             json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-        rc, _, err = self.run_once("15:00", "合并测试", "--date", "2026-11-18")
+        rc, _, err = self.run_once("15:00", "合并测试", "--date", today)
         self.assertEqual(rc, 0, err)
         wake = self.window("wake")
         self.assertEqual(wake.get("fireCount"), 2, "重建把运行时计数清了")
         self.assertEqual(wake.get("state"), "ringing", "正在响的窗口被打回 pending")
-        self.assertEqual(wake.get("ackedAt"), "2026-11-18T07:01:00+08:00")
+        self.assertEqual(wake.get("ackedAt"), f"{today}T07:01:00+08:00")
+
+    def test_cross_day_does_not_merge_yesterday_state(self):
+        """账本停在昨天时，rtc_once 重建今天账本不许把昨天的 acked 盖到今天。"""
+        routine = base_routine()
+        self.write_routine(routine)
+        today = core.now_for(routine).date()
+        yesterday = (today - timedelta(days=1)).isoformat()
+
+        rc, _, err = self.cli("plan", now=f"{yesterday}T06:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.cli("ack", "--window", "wake", "--text", "起了", now=f"{yesterday}T08:01:00+08:00")
+        self.assertEqual(rc, 0, err)
+
+        rc, out, err = self.run_once("23:59", "跨日", "--date", today.isoformat())
+        self.assertEqual(rc, 0, err)
+        self.assertIn("账本已跨日", err)
+        wake = self.window("wake")
+        self.assertNotEqual(wake.get("state"), "acked", "昨天的确认被合并到了今天")
+        self.assertFalse(wake.get("ackedAt"), "昨天的 ackedAt 被合并到了今天")
 
 
 if __name__ == "__main__":
