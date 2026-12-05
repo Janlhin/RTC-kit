@@ -1,9 +1,34 @@
+#!/usr/bin/env python3
+"""一次性补丁：把 rtc_metrics.py 的 cmd_metrics 拆成可复用 helpers。
+
+历史脚本，保留只为留痕。用法：
+
+    python tools/one-off/patch_metrics.py --repo <RTC-kit 仓库根目录>
+
+默认取当前工作目录；不再硬编码某台机器的临时路径。
+"""
+
+from __future__ import annotations
+
+import argparse
 import pathlib
 
-p = pathlib.Path(r"C:\Users\Janlhin\AppData\Local\Temp\rtckit-work\code\rtc.py")
-t = p.read_text(encoding="utf-8")
 
-helpers = '''def _metrics_tables(con) -> None:
+def main() -> int:
+    ap = argparse.ArgumentParser(description="把 rtc_metrics.py 的 cmd_metrics 拆成 helpers")
+    ap.add_argument("--repo", default=".", help="RTC-kit 仓库根目录（默认当前目录）")
+    args = ap.parse_args()
+
+    p = pathlib.Path(args.repo).resolve() / "code" / "rtc_metrics.py"
+    if not p.is_file():
+        print(f"patch_metrics: 找不到 {p}（用 --repo 指定仓库根目录）")
+        return 3
+    t = p.read_text(encoding="utf-8")
+    if "def _metrics_tables(" in t:
+        print("patch_metrics: 已经拆分过，无需重复打补丁")
+        return 0
+
+    helpers = '''def _metrics_tables(con) -> None:
     con.execute(
         """CREATE TABLE IF NOT EXISTS daily (
              date TEXT NOT NULL, window TEXT NOT NULL, label TEXT,
@@ -123,10 +148,10 @@ def metrics_dump() -> Path | None:
 
 '''
 
-start = "def cmd_metrics(args) -> int:"
-end = '    if args.action == "schedule":'
+    start = "def cmd_metrics("
+    end = '    if args.action == "schedule":'
 
-new_preamble = '''def cmd_metrics(args) -> int:
+    new_preamble = '''def cmd_metrics(args) -> int:
     state = load_state()
     if not state:
         print("metrics: 没有状态文件", file=sys.stderr)
@@ -141,8 +166,17 @@ new_preamble = '''def cmd_metrics(args) -> int:
     _metrics_tables(con)
 '''
 
-i = t.index(start)
-j = t.index(end, i)
-t = t[:i] + helpers + new_preamble + t[j:]
-p.write_text(t, encoding="utf-8")
-print("cmd_metrics 已拆分；helpers 已插入")
+    try:
+        i = t.index(start)
+        j = t.index(end, i)
+    except ValueError:
+        print("patch_metrics: 找不到 cmd_metrics 或 schedule 分支，脚本已过时，请手工处理")
+        return 3
+    t = t[:i] + helpers + new_preamble + t[j:]
+    p.write_text(t, encoding="utf-8")
+    print("cmd_metrics 已拆分；helpers 已插入")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
