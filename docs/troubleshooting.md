@@ -435,6 +435,38 @@ git clone <仓库地址> C:\Temp\rtc-restore
 > 隐私提醒：这个仓库里会有你的作息、提醒文案、确认原文（`alarms.json` 的 `ackText`）。
 > **务必用私有库**；公开库等于把这些发到互联网上。
 
+### 8.5 远端同步排错（GitHub / GitLab / HuggingFace）
+
+这是 gitarchive 之外的第三层（详见 [remote-sync.md](remote-sync.md)）。配置和排错都跟它不同：
+gitarchive 把 URL 原样交给 git、走系统凭据；远端同步只认 `remotes` 段 + 环境变量 token。
+
+| 症状 | 原因 | 怎么办 |
+|---|---|---|
+| `remote-sync: 远端配置告警：远端 #1 配置里写了 token 字段，已忽略` | 把明文 token 写进了 `backup.json` | 删掉那个字段，改设环境变量（`GITHUB_TOKEN` / `GITLAB_TOKEN` / `HF_TOKEN`）；值不会回显，但请立即撤销这枚已泄露的 token |
+| `环境变量 GITHUB_TOKEN 未设置或为空，已跳过` | shell 里没注入 token | 按 [remote-sync.md](remote-sync.md) 的表设好变量，重跑；`--dry-run` 会显示「token_env=…=未设置」 |
+| `remote: denied` / `403` | token 权限不够或选错仓库 | GitHub 要 `Contents: Read and write`；GitLab 要 `write_repository`；HF 要 `write`。确认只授权了那个私有库 |
+| `认证失败` 但 token 明明对了 | 用户名不对或自建 host 解析错 | 三家默认用户名分别是 `x-access-token` / `oauth2` / `user`；自建 GitLab 把 `repo` 写成完整 `https://域名/group/repo.git` |
+| 提示 `non-fast-forward` / `rejected` | 远端被别的机器推过，和本地镜像分叉 | 代码**不强推**。到镜像目录手动 `git pull --rebase` 后再跑一次；或确认远端内容无误后只保留一份 |
+| 某家失败，别家却成功了 | 设计如此：每家独立记账，互不阻断 | `state/.remote-sync-last.json` 里失败那家是 `failed`，别家是 `ok`；修好那家单独 `--provider` 重跑 |
+| 日志里看到 `***` | 脱敏生效，这是正常的 | 本模块不会把原始 token 写进状态文件，也不会回显；但无法排除继承的 credential helper / git tracing 等机制留存，token 作为子进程参数短暂可见（隔离策略见 [remote-sync.md](remote-sync.md)） |
+| 内容没变却还在 push | 上次 push 失败，本地镜像有未发送的 commit；这是刻意的独立重试，不再被「工作区干净」掩盖 | 让它推完，成功后下次才会 `skipped`；不要为此清空状态文件；若一直失败按上面的 `denied` / `non-fast-forward` 两行排查 |
+| 每天自动没跑 | 三家都 `enabled: false`，或 `remotes` 段写错位置 | `--dry-run` 会列出「没有启用的远端」；确认 `remotes` 是数组，与 `targets` / `git` 同级 |
+
+查看上次结果：
+
+```bash
+python code/rtc.py --workspace <工作区> remote-sync --status
+```
+
+先看再推（永远不 push）：
+
+```bash
+python code/rtc.py --workspace <工作区> remote-sync --dry-run
+```
+
+> 本地 zip 或 gitarchive 失败时，远端同步仍会照跑；反过来远端全挂，本地备份也照常完成。
+> 备份那一行提示里，`远端:` 开头的就是这一层的错误。
+
 ---
 
 ## 9. 出差 / 生病 / 开会：整段静音

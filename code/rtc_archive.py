@@ -247,8 +247,16 @@ def daily_backup(now: datetime) -> list[str]:
 
     targets, keep = backup_config()
     has_git = bool(git_archive_config())
-    if not targets and not has_git:
-        return []  # 一样都没配，静默；手动 backup / gitarchive 会明确告诉你
+    # 远端同步是本文件之后新增的一层；本地导入避免与 rtc_core 的循环依赖。
+    # 这一层出任何岔子都不能影响 zip / gitarchive，连判定顺序都不动。
+    try:
+        import rtc_remote_sync as remote_sync
+
+        has_remotes = remote_sync.has_remotes()
+    except Exception:
+        has_remotes = False
+    if not targets and not has_git and not has_remotes:
+        return []  # 一样都没配，静默；手动 backup / gitarchive / remote-sync 会明确告诉你
 
     written: list[Path] = []
     existing: list[Path] = []
@@ -259,6 +267,12 @@ def daily_backup(now: datetime) -> list[str]:
     if has_git:
         did_git, git_errors = git_archive(now)
         errors = list(errors) + [f"git: {e}" for e in git_errors]
+    if has_remotes:
+        try:
+            remote_errors = remote_sync.sync_all(now)
+        except Exception as e:  # 远端失败绝不能拖垮本地备份
+            remote_errors = [f"同步异常 {type(e).__name__}: {e}"]
+        errors = list(errors) + [f"远端: {e}" for e in remote_errors]
 
     record_mark(today, now, len(written) + len(existing), did_git if has_git else None, errors)
     if errors:
