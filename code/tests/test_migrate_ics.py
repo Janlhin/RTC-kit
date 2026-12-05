@@ -143,6 +143,38 @@ class MigrateIcsCase(unittest.TestCase):
         self.assertEqual(_sha(self.routine_p), before_routine)
         self.assertEqual(_sha(self.state_p), before_state)
 
+    def test_iana_timezone_projects_wall_clock_with_tzid(self):
+        """有 IANA 时区、没有 tzOffset 时，07:00 必须原样写成 07:00 + TZID，不能按 +08:00 折算。"""
+        try:
+            from zoneinfo import ZoneInfo
+
+            ZoneInfo("America/New_York")
+        except Exception:  # pragma: no cover - 本机缺 tzdata 时跳过
+            self.skipTest("需要 tzdata 才能验证 IANA 投影")
+        routine = _routine()
+        routine["timezone"] = "America/New_York"
+        routine.pop("tzOffset", None)
+        routine["alarmWindows"] = [routine["alarmWindows"][0]]
+        self.routine_p.write_text(json.dumps(routine, ensure_ascii=False), encoding="utf-8")
+
+        migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
+        text = next(ics.calendar_dir(self.ws).glob("*.ics")).read_text(encoding="utf-8")
+        self.assertIn("DTSTART;TZID=America/New_York:20261118T070000", text)
+        self.assertIn("DTEND;TZID=America/New_York:20261118T072500", text)
+        self.assertIn("X-RTC-TZID:America/New_York", text)
+        self.assertNotIn("DTSTART:20261117T230000Z", text, "被错误按 +08:00 折算成了 UTC")
+
+    def test_unknown_iana_without_offset_is_rejected(self):
+        """IANA 名加载不了又没有 tzOffset：拒绝迁移，不能静默按 +08:00 算。"""
+        routine = _routine()
+        routine["timezone"] = "Mars/Olympus"
+        routine.pop("tzOffset", None)
+        self.routine_p.write_text(json.dumps(routine, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
+        self.assertIn("Mars/Olympus", str(ctx.exception))
+        self.assertFalse(ics.calendar_dir(self.ws).exists(), "失败时不该留下半份日历")
+
     def test_second_apply_is_idempotent(self):
         migrate.apply_migration_to_ics(self.ws, self.backup, as_of=self.as_of)
         first_uids = {e["uid"] for e in ics.load_all_events(self.ws)}
