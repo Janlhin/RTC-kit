@@ -101,7 +101,10 @@ def _fixed_offset(offset: str) -> timezone:
 
 
 def parse_iso(s: str, fallback_tz: tzinfo) -> datetime:
-    dt = datetime.fromisoformat(s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError as exc:
+        raise Validation(f"无效的 ISO 8601 时刻：{s!r}（{exc}）") from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=fallback_tz)
     return dt
@@ -4545,6 +4548,8 @@ def main(argv: list[str] | None = None) -> int:
         set_workspace(Path(args.workspace))
 
     try:
+        if getattr(args, "now", None) is not None:
+            parse_iso(args.now, UTC)  # Validate syntax before early returns or file writes.
         return cast(int, args.func(args))
     except Validation as e:
         print(f"校验失败：{e}", file=sys.stderr)

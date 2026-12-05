@@ -1,0 +1,84 @@
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from test_rtc import RtcCase, base_routine, rtc
+
+
+class TestInvalidNow(RtcCase):
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine())
+
+    def test_invalid_now_commands(self):
+        commands = [
+            ["plan"],
+            ["due"],
+            ["simulate"],
+            ["pause", "--days", "1"],
+            ["resume"],
+            ["ack", "--window", "wake"],
+            ["check", "--window", "wake", "--item", "1"],
+            ["postpone", "--window", "wake"],
+            ["cancel", "--window", "wake"],
+            ["complete", "--window", "wake"],
+            ["create", "--title", "Synthetic", "--when", "明天九点"],
+            ["edit", "--uid", "synthetic@rtc"],
+            ["disable", "--window", "wake"],
+            ["enable", "--window", "wake"],
+            ["brief"],
+        ]
+        for cmd in commands:
+            for bad in ["abc", "2026-13-99T99:99", "2026-12-05T09:00:00+99:00"]:
+                with self.subTest(cmd=cmd[0], bad=bad):
+                    rc, out, err = self.cli(*cmd, now=bad)
+                    self.assertEqual(rc, 3, err)
+                    self.assertEqual(out, "")
+                    self.assertIn("校验失败", err)
+                    self.assertNotIn("Traceback", err)
+
+    def test_explicit_empty_now_is_rejected_without_writes(self):
+        for command in [["plan"], ["resume"], ["enable", "--window", "wake"]]:
+            for value in ["", " ", "\t"]:
+                with self.subTest(command=command, value=value):
+                    before = {
+                        str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()
+                    }
+                    # Pass the empty argument directly: cli(now="") omits it.
+                    rc, out, err = self.cli(*command, "--now", value)
+                    self.assertEqual(rc, 3, err)
+                    self.assertEqual(out, "")
+                    self.assertIn("校验失败", err)
+                    self.assertNotIn("Traceback", err)
+                    after = {
+                        str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()
+                    }
+                    self.assertEqual(before, after)
+
+    def test_invalid_now_wrappers(self):
+        repo = Path(__file__).resolve().parents[2]
+        for name in ["rtc_plan.py", "rtc_due.py"]:
+            with self.subTest(script=name):
+                result = subprocess.run(
+                    [sys.executable, str(repo / "code" / name)],
+                    env=dict(os.environ, RTC_WORKSPACE=str(self.ws), RTC_NOW="abc", PYTHONIOENCODING="utf-8"),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("校验失败", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_valid_parse_semantics(self):
+        tz = timezone(timedelta(hours=8))
+        for value in ["2026-12-05T09:00:00+08:00", "2026-12-05T09:00:00", "2026-12-05T01:00:00Z"]:
+            with self.subTest(value=value):
+                expected = datetime.fromisoformat(value)
+                if expected.tzinfo is None:
+                    expected = expected.replace(tzinfo=tz)
+                self.assertEqual(rtc.parse_iso(value, tz).isoformat(), expected.isoformat())
+
