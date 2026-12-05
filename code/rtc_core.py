@@ -466,6 +466,7 @@ _WINDOW_KEYS = frozenset(
         "ackHints",
         "canceled",
         "checklist",
+        "checklistRepeat",
         "dateTypes",
         "ddlLadder",
         "disabled",
@@ -1147,9 +1148,19 @@ def _window_bounds(w: dict[str, Any]) -> tuple[time, time]:
         raise Validation(f"start/end 格式不对（{e}）") from e
 
 
+def _checklist_repeats(w: dict[str, Any]) -> bool:
+    """清单窗口是否按窗口节奏重复响（#147）。
+
+    旧行为是「带清单就一天只响一次」，很多已部署配置靠这个语义。新配置可以显式
+    写 ``checklistRepeat: true`` 改成「按 start/end/interval 重复，直到勾完」，
+    未写时保持旧语义，不能因为升级把老清单窗口改成一天响十几次。
+    """
+    return bool((w.get("checklist") or []) and w.get("checklistRepeat"))
+
+
 def _check_window_arithmetic(w: dict[str, Any]) -> None:
     """单窗口的数值校验：只拦「算错」这类，避免一条坏配置拖垮整天。"""
-    if w.get("oneOff") or w.get("dueDate") or (w.get("checklist") or []):
+    if w.get("oneOff") or w.get("dueDate") or ((w.get("checklist") or []) and not _checklist_repeats(w)):
         return
     start, end = _window_bounds(w)
     try:
@@ -1243,9 +1254,12 @@ def build_windows(
         label = w.get("label") or w["id"]
         if is_review:
             label = f"{label}（复盘）"
-        if due or items_def or is_review:
-            # 倒计时 / 清单 / 复盘：每天只提醒一次。
-            # 倒计时的剩余天数由代码算；清单要逐项打勾，都不该每 5 分钟响。
+        if due or is_review:
+            # 倒计时 / 复盘：每天只提醒一次。
+            # 倒计时的剩余天数由代码算，不该每 5 分钟响。
+            exp = 1
+        elif items_def and not _checklist_repeats(w):
+            # 旧清单窗口：逐项打勾，一天只提醒一次（兼容既有配置）。
             exp = 1
         elif one_off:
             # 一次性提醒只响一次，不做算术校验（end 可比 start 晚，用于容忍错过 start 那一分钟）
@@ -1427,13 +1441,20 @@ def _migrate_checklist(prev: dict[str, Any], w: dict[str, Any]) -> None:
         w["fireCount"] = int(prev.get("fireCount", 0))
 
 
-def carry_forward(old: dict[str, Any] | None, fresh: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def carry_forward(
+    old: dict[str, Any] | None,
+    fresh: list[dict[str, Any]],
+    reset_ringing: bool = False,
+) -> list[dict[str, Any]]:
     """只增不改：同日同 id 的终态窗口原样带回，避免重建冲掉确认。
 
     `ringing`（正在响）也算：它带着 fireCount 与 lastFiredAt。
     同一天重建（`plan --force`）时若把它重置成 pending，下一次 tick 会
     再响一轮，而 fireCount 是从 0 重新数——上限形同虚设。
     `rtc_once.py` 每加一条提醒都跑一次 `plan --force`，这条路径是常走的。
+
+    `reset_ringing=True` 只给显式 `plan --force --reset-ringing` 用：明确
+    接受“正在响的窗口会重新按新 expectFires 计数”，不是默认行为。
     """
     if not old:
         return fresh
@@ -1446,7 +1467,7 @@ def carry_forward(old: dict[str, Any] | None, fresh: list[dict[str, Any]]) -> li
             merged.append(w)
             continue
         pstate = p.get("state")
-        if pstate == "ringing":
+        if pstate == "ringing" and not reset_ringing:
             merged.append(p)
             continue
         keep = bool(pstate) and pstate in TERMINAL
@@ -2104,7 +2125,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     fresh += event_windows
 
     if old and old.get("planDate") == today:
-        windows = carry_forward(old, fresh)
+        windows = carry_forward(old, fresh, reset_ringing=bool(getattr(args, "reset_ringing", False)))
     else:
         # 跨日：窗口全部重建，但清单的勾选状态要带过去
         prev_windows = {x["id"]: x for x in (old or {}).get("windows", [])}
@@ -2359,6 +2380,64 @@ def cmd_due(args: argparse.Namespace) -> int:
     return rc
 
 
+def _due_message(
+    hit: dict[str, Any], now: datetime, routine: dict[str, Any], state: dict[str, Any]
+) -> list[str]:
+    """生成一条到点提醒的投递文案。
+
+    单条窗口的字节与旧实现保持一致；多条同刻命中时由调用方用空行拼接。
+    """
+    n = int(hit["fireCount"])
+    if hit.get("format"):
+        # 摘要窗口：文案现算（今天完成什么、还欠什么、响了几次），不靠模型在线。
+        # 算不出来就退回普通提醒——宁可少一段内容，不能因此不响。
+        try:
+            lines = list(brief.build_digest(routine, state, hit, now))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            print(f"digest: 摘要生成失败（{type(e).__name__}: {e}），本次用普通提醒", file=sys.stderr)
+        else:
+            if hit.get("expectFires", 1) > 1 and n < hit["expectFires"]:
+                lines.append(f"回复「{hit['ackHint']}」就不响了。")
+            return lines
+    head = f"{hit['label']} —— {now.strftime('%H:%M')}"
+    if hit.get("review"):
+        head += "（复盘：昨天已结束）"
+    if hit.get("dueDate"):
+        days = (date.fromisoformat(hit["dueDate"]) - now.date()).days
+        if days == 0:
+            head += "（最后一天！）"
+        elif days == 1:
+            head += "（明天截止）"
+        elif days > 1:
+            head += f"（距截止还有 {days} 天）"
+        else:
+            head += f"（已过期 {-days} 天）"
+    if n > 1:
+        head += f"（第 {n} 次）"
+    lines = [head]
+    items = hit.get("checklist") or []
+    if items:
+        done = set(hit.get("checked") or [])
+        left = [i for i in items if i["id"] not in done]
+        head = lines[0]
+        head += f"（还剩 {len(left)} 项）"
+        lines[0] = head
+        row = []
+        for it in items:
+            mark = "☑" if it["id"] in done else "☐"
+            row.append(f"{mark} {it['label']}")
+        for i in range(0, len(row), 6):
+            lines.append(" ".join(row[i : i + 6]))
+        # 清单只在第一次响时教一遍怎么勾，之后靠「还剩 N 项」自己看
+        if n == 1:
+            lines.append(f"逐项说「{items[0]['label']}拿到了」；全部打完说「{hit['ackHint']}」")
+    elif hit.get("expectFires", 1) > 1 and (n == 1 or n == hit["expectFires"]):
+        # 只响一次的提醒：送达即完成，说「回复就不响了」纯属添乱。
+        # 会反复响的：第一次教一遍，最后一次再提醒一遍怎么停，中间靠「第 N 次」自己看。
+        lines.append(f"回复「{hit['ackHint']}」就不响了。")
+    return lines
+
+
 def _due_eval(
     args: argparse.Namespace,
     routine: dict[str, Any],
@@ -2546,42 +2625,53 @@ def _due_eval(
         print(head)
         return 0
 
-    # 2) 找命中窗口
+    # 2) 收集所有命中窗口（#152：同一 tick 可以多条一起发）
     # 早报兜底窗口（format=report-fallback）：当天已有「汇报送达」的回执时，
     # 这一窗不响、直接判 delivered（不是 skipped——它的任务确实完成了，只是由
     # 9:00 的 agent cron 完成）。必须在选 hit 之前处理，否则会重复投递。
     # 没有回执（写好了但没发出去 / 根本没写）→ 照常投递，内容见 build_digest。
-    hit = None
+    hits: list[dict[str, Any]] = []
     for w in state["windows"]:
         start, end = datetime.fromisoformat(w["start"]), datetime.fromisoformat(w["end"])
-        if start <= now <= end and w["state"] in {"pending", "ringing"}:
-            if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
-                # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为
-                # 回执晚到就被抹成「从未投递」，否则历史会失真。
-                prior = deepcopy(w)
-                if int(w.get("fireCount", 0)) > 0:
-                    w["state"] = "delivered"
-                    w.pop("missedReason", None)
-                else:
-                    w["state"] = "skipped"
-                    w["missedReason"] = "covered_by_receipt"
-                missed_changes.append((w["id"], prior))
-                changed = True
-                continue
-            if w["id"] in stuck_ids:
-                # 取消意图没落地：这一窗本次不响；告警攒着，状态写定论后再投递，
-                # 走 #78 的 guard.json 节流，同一窗口当天只报一次。
-                pending.append(
-                    (
-                        "cancel-stuck:" + w["id"],
-                        f"⚠️ {w['id']} 的取消没生效，需人工确认：已登记取消意图，账本仍是 {w['state']}",
-                    )
+        if not (start <= now <= end and w["state"] in {"pending", "ringing"}):
+            continue
+        if w.get("format") == "report-fallback" and brief.report_delivered(now.date()):
+            # 没响过才叫 skipped；已经响过（fireCount>0）的兜底不能因为
+            # 回执晚到就被抹成「从未投递」，否则历史会失真。
+            prior = deepcopy(w)
+            if int(w.get("fireCount", 0)) > 0:
+                w["state"] = "delivered"
+                w.pop("missedReason", None)
+            else:
+                w["state"] = "skipped"
+                w["missedReason"] = "covered_by_receipt"
+            missed_changes.append((w["id"], prior))
+            changed = True
+            continue
+        if w["id"] in stuck_ids:
+            # 取消意图没落地：这一窗本次不响；告警攒着，状态写定论后再投递，
+            # 走 #78 的 guard.json 节流，同一窗口当天只报一次。
+            pending.append(
+                (
+                    "cancel-stuck:" + w["id"],
+                    f"⚠️ {w['id']} 的取消没生效，需人工确认：已登记取消意图，账本仍是 {w['state']}",
                 )
+            )
+            continue
+        if int(w["fireCount"]) >= int(w["expectFires"]):
+            # 已达上限的窗口只跳过它自己；不能像旧实现那样直接 return，
+            # 否则同一 tick 后面本该响的窗口会被它挡住（#152）。
+            print(f"due: {w['id']} 已达上限 {w['expectFires']} 次，静默", file=sys.stderr)
+            continue
+        if w.get("lastFiredAt"):
+            last = datetime.fromisoformat(w["lastFiredAt"])
+            gap = (now - last).total_seconds() / 60
+            if gap < w["intervalMin"] - 1:
+                print(f"due: {w['id']} 距上次 {gap:.1f} 分钟，未到间隔，静默", file=sys.stderr)
                 continue
-            hit = w
-            break
+        hits.append(w)
 
-    if hit is None:
+    if not hits:
         if changed:
             state["rev"] = rev + 1
             try:
@@ -2607,26 +2697,15 @@ def _due_eval(
         flush_alerts()
         return 0
 
-    # 3) 三个条件
-    if hit["fireCount"] >= hit["expectFires"]:
-        print(f"due: {hit['id']} 已达上限 {hit['expectFires']} 次，静默", file=sys.stderr)
-        flush_alerts()
-        return 0
-    if hit.get("lastFiredAt"):
-        last = datetime.fromisoformat(hit["lastFiredAt"])
-        gap = (now - last).total_seconds() / 60
-        if gap < hit["intervalMin"] - 1:
-            print(f"due: 距上次 {gap:.1f} 分钟，未到间隔，静默", file=sys.stderr)
-            flush_alerts()
-            return 0
-
-    prior_hit = deepcopy(hit)
-    hit["state"] = "ringing"
-    hit["fireCount"] += 1
-    hit["lastFiredAt"] = now.isoformat()
-    if hit.get("oneOff"):
-        # 一次性提醒：送达即完成，不需要等确认（对应旧系统 deleteAfterRun 语义）
-        hit["state"] = "delivered"
+    # 3) 所有命中窗口一起提交：一次 rev +1、一次状态写盘、每条各记一次审计
+    prior_hits = [deepcopy(w) for w in hits]
+    for w in hits:
+        w["state"] = "ringing"
+        w["fireCount"] = int(w["fireCount"]) + 1
+        w["lastFiredAt"] = now.isoformat()
+        if w.get("oneOff"):
+            # 一次性提醒：送达即完成，不需要等确认（对应旧系统 deleteAfterRun 语义）
+            w["state"] = "delivered"
     state["rev"] = rev + 1
     try:
         atomic_write(STATE, state, expected_rev=rev)
@@ -2651,15 +2730,16 @@ def _due_eval(
             new=_audit_state_change(state, after),
             ts=now,
         )
-    audit.record(
-        "due-fire",
-        hit["id"],
-        actor=audit.ACTOR_PROGRAM,
-        source="due",
-        old={"window": prior_hit},
-        new=_audit_state_change(state, hit),
-        ts=now,
-    )
+    for hit, prior_hit in zip(hits, prior_hits, strict=True):
+        audit.record(
+            "due-fire",
+            hit["id"],
+            actor=audit.ACTOR_PROGRAM,
+            source="due",
+            old={"window": prior_hit},
+            new=_audit_state_change(state, hit),
+            ts=now,
+        )
     # 状态确实写下去了，才轮到投递攒着的对账告警
     flush_alerts()
 
@@ -2669,55 +2749,12 @@ def _due_eval(
     if res.startswith(("read-failed", "write-failed")):
         print(f"brief: AGENTS.md 同步失败（{res}）", file=sys.stderr)
 
-    n = hit["fireCount"]
-    if hit.get("format"):
-        # 摘要窗口：文案现算（今天完成什么、还欠什么、响了几次），不靠模型在线。
-        # 算不出来就退回普通提醒——宁可少一段内容，不能因此不响。
-        try:
-            print("\n".join(brief.build_digest(routine, state, hit, now)))
-        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
-            print(f"digest: 摘要生成失败（{type(e).__name__}: {e}），本次用普通提醒", file=sys.stderr)
-        else:
-            if hit.get("expectFires", 1) > 1 and n < hit["expectFires"]:
-                print(f"回复「{hit['ackHint']}」就不响了。")
-            return 0
-    head = f"{hit['label']} —— {now.strftime('%H:%M')}"
-    if hit.get("review"):
-        head += "（复盘：昨天已结束）"
-    if hit.get("dueDate"):
-        days = (date.fromisoformat(hit["dueDate"]) - now.date()).days
-        if days == 0:
-            head += "（最后一天！）"
-        elif days == 1:
-            head += "（明天截止）"
-        elif days > 1:
-            head += f"（距截止还有 {days} 天）"
-        else:
-            head += f"（已过期 {-days} 天）"
-    if n > 1:
-        head += f"（第 {n} 次）"
-    lines = [head]
-    items = hit.get("checklist") or []
-    if items:
-        done = set(hit.get("checked") or [])
-        left = [i for i in items if i["id"] not in done]
-        head = lines[0]
-        head += f"（还剩 {len(left)} 项）"
-        lines[0] = head
-        row = []
-        for it in items:
-            mark = "☑" if it["id"] in done else "☐"
-            row.append(f"{mark} {it['label']}")
-        for i in range(0, len(row), 6):
-            lines.append(" ".join(row[i : i + 6]))
-        # 清单只在第一次响时教一遍怎么勾，之后靠「还剩 N 项」自己看
-        if n == 1:
-            lines.append(f"逐项说「{items[0]['label']}拿到了」；全部打完说「{hit['ackHint']}」")
-    elif hit.get("expectFires", 1) > 1 and (n == 1 or n == hit["expectFires"]):
-        # 只响一次的提醒：送达即完成，说「回复就不响了」纯属添乱。
-        # 会反复响的：第一次教一遍，最后一次再提醒一遍怎么停，中间靠「第 N 次」自己看。
-        lines.append(f"回复「{hit['ackHint']}」就不响了。")
-    print("\n".join(lines))
+    messages = [_due_message(hit, now, routine, state) for hit in hits]
+    if len(messages) == 1:
+        print("\n".join(messages[0]))
+    else:
+        # 多条同刻命中：空行分隔，不能把两条文案粘成一行。
+        print("\n\n".join("\n".join(lines) for lines in messages))
     return 0
 
 
@@ -3683,7 +3720,10 @@ def cmd_set_time(args: argparse.Namespace) -> int:
         w["end"] = args.end
 
     # 窗口长度变化 -> 重算 expectFires（与 plan 的算术校验保持一致）
-    if not (w.get("dueDate") or w.get("checklist") or w.get("oneOff")):
+    fixed_once = bool(
+        w.get("dueDate") or w.get("oneOff") or ((w.get("checklist") or []) and not _checklist_repeats(w))
+    )
+    if not fixed_once:
         w["expectFires"] = expect_fires(start, end, int(w["intervalMin"]))
 
     try:
@@ -3755,6 +3795,16 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["intervalMin"] = args.interval
     if args.ack:
         w["ackHints"] = list(args.ack)
+    if getattr(args, "checklist", None) is not None:
+        # 清单只能走命令写入：手改 routines.json 会触发 handedit 告警（#147）。
+        w["checklist"] = [str(x).strip() for x in args.checklist if str(x).strip()]
+    if getattr(args, "checklist_repeat", False):
+        w["checklistRepeat"] = True
+    if getattr(args, "checklist_once", False):
+        w.pop("checklistRepeat", None)
+    if w.get("checklistRepeat") and not (w.get("checklist") or []):
+        print("add-window: --checklist-repeat 必须同时给 --checklist", file=sys.stderr)
+        return 3
     if args.format is not None:
         if args.format == "none":
             w.pop("format", None)
@@ -3809,9 +3859,11 @@ def cmd_add_window(args: argparse.Namespace) -> int:
     if interval <= 0:
         print("add-window: --interval 必须是正整数", file=sys.stderr)
         return 3
-    # 一次性 / 倒计时 / 清单窗口每天只响一次，expectFires 由类型固定为 1；
-    # 只改文案时如果按时刻算术重算，会把「响一次」改写成「响五次」。
-    fixed_once = bool(w.get("oneOff") or w.get("dueDate") or w.get("checklist"))
+    # 一次性 / 倒计时 / 旧清单窗口每天只响一次，expectFires 由类型固定为 1；
+    # 显式 checklistRepeat=true 的清单窗口才按 start/end/interval 算（#147）。
+    fixed_once = bool(
+        w.get("oneOff") or w.get("dueDate") or ((w.get("checklist") or []) and not _checklist_repeats(w))
+    )
     computed = 1 if fixed_once else expect_fires(start, end, interval)
     if args.expect_fires is not None and int(args.expect_fires) != computed:
         why = "一次性/倒计时/清单窗口固定为 1" if fixed_once else f"应为 {computed}"
@@ -4372,6 +4424,177 @@ def cmd_enable(args: argparse.Namespace) -> int:
     return 0
 
 
+_TASKS_DAILY_HEADING = "## 每日固定"
+_TASKS_TODAY_HEADING = "## Today"
+_TASKS_DAILY_SUBHEADING = "### 每日固定"
+_TASKS_DAILY_TEMPLATE_RE = re.compile(r"^\s*-\s*\[ \]\s+(td-daily-[a-z0-9-]+)\s+(.+?)\s*$")
+_TASKS_ANY_ID_RE = re.compile(r"\btd-[0-9]{8}(?:-[0-9]{4})?-[a-z0-9-]+\b")
+
+
+def _tasks_section(lines: list[str], heading: str) -> tuple[int, int] | None:
+    """返回某个 `##` 分区的内容范围 [start, end)，找不到返回 None。"""
+    start = next((i for i, line in enumerate(lines) if line.strip() == heading), None)
+    if start is None:
+        return None
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        stripped = lines[i].strip()
+        if stripped.startswith("## ") or stripped == "---":
+            end = i
+            break
+    return start + 1, end
+
+
+def _tasks_daily_templates(lines: list[str]) -> list[tuple[str, str]]:
+    """读 `## 每日固定` 里的模板，返回 [(td-daily-slug, 标题)]。
+
+    模板只认 `[ ]`；`[x]` / `[~]` 是人对模板本身的处置，不自动生成当天实例。
+    """
+    span = _tasks_section(lines, _TASKS_DAILY_HEADING)
+    if span is None:
+        return []
+    start, end = span
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for line in lines[start:end]:
+        m = _TASKS_DAILY_TEMPLATE_RE.match(line)
+        if not m:
+            continue
+        tid, title = m.group(1), m.group(2).strip()
+        if tid in seen:
+            raise Validation(f"每日固定项 id 重复：{tid}")
+        seen.add(tid)
+        out.append((tid, title))
+    return out
+
+
+def _tasks_existing_ids(*paths: Path) -> set[str]:
+    """扫描 tasks.md / tasks-completed.md，拿到已经出现过的实例 id。"""
+    found: set[str] = set()
+    for path in paths:
+        if not path.is_file():
+            continue
+        found.update(_TASKS_ANY_ID_RE.findall(path.read_text(encoding="utf-8")))
+    return found
+
+
+def _insert_daily_instances(lines: list[str], block: list[str]) -> list[str]:
+    """把当天实例插进 Today 的 `### 每日固定` 子区；没有就新建。"""
+    span = _tasks_section(lines, _TASKS_TODAY_HEADING)
+    if span is None:
+        raise Validation("tasks.md 没有 ## Today，无法放入每日固定项")
+    start, end = span
+    sub = next(
+        (i for i in range(start, end) if lines[i].strip() == _TASKS_DAILY_SUBHEADING),
+        None,
+    )
+    if sub is None:
+        # Today 顶部建一个稳定的子区，避免混进 principal/assistant 分组。
+        insert_at = start
+        lead = ["\n", _TASKS_DAILY_SUBHEADING + "\n", "\n"]
+        trail = ["\n"]
+        return lines[:insert_at] + lead + block + trail + lines[insert_at:]
+    # 已有子区：插在它结束前（下一个 ### 或 Today 结束）。
+    sub_end = end
+    for i in range(sub + 1, end):
+        if lines[i].strip().startswith("### "):
+            sub_end = i
+            break
+    insert_at = sub_end
+    lead = []
+    trail = []
+    if insert_at > 0 and lines[insert_at - 1].strip():
+        lead = ["\n"]
+    if insert_at < len(lines) and lines[insert_at].strip():
+        trail = ["\n"]
+    return lines[:insert_at] + lead + block + trail + lines[insert_at:]
+
+
+def cmd_tasks_prep(args: argparse.Namespace) -> int:
+    """把 `## 每日固定` 模板落成当天 `## Today` 实例（#146）。
+
+    口径（B：放入 Today，计入 12 条上限）：
+      - 模板身份 `td-daily-<slug>` 跨日稳定；当天实例 `td-YYYYMMDD-daily-<slug>`；
+      - 只生成当天，不补昨天/漏掉的日子；
+      - 同一天重复跑幂等：tasks.md 或 tasks-completed.md 里已有该实例 id 就跳过；
+      - 当天勾完归档后同一天再跑也不重生，次日才用新 id 生成。
+    """
+    path = WORKSPACE / "tasks.md"
+    if not path.is_file():
+        print("tasks-prep: 没有 tasks.md，跳过", file=sys.stderr)
+        return 0
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    try:
+        templates = _tasks_daily_templates(lines)
+    except Validation as e:
+        print(f"tasks-prep: {e}", file=sys.stderr)
+        return 3
+    if not templates:
+        print("tasks-prep: 没有每日固定项，跳过", file=sys.stderr)
+        return 0
+
+    if args.date:
+        try:
+            day = date.fromisoformat(args.date)
+        except ValueError:
+            print(f"tasks-prep: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
+            return 3
+    else:
+        day = _today_for_tasks()
+    day_compact = day.strftime("%Y%m%d")
+    existing = _tasks_existing_ids(path, WORKSPACE / "tasks-completed.md")
+    additions: list[str] = []
+    for tid, title in templates:
+        slug = tid.removeprefix("td-daily-")
+        instance = f"td-{day_compact}-daily-{slug}"
+        if instance in existing:
+            continue
+        additions.append(f"- [ ] {instance} {title}\n")
+    if not additions:
+        print(f"tasks-prep: {day.isoformat()} 的每日固定项已生成，跳过", file=sys.stderr)
+        return 0
+    if getattr(args, "dry_run", False):
+        print("".join(additions), end="")
+        return 0
+
+    try:
+        new_lines = _insert_daily_instances(lines, additions)
+    except Validation as e:
+        print(f"tasks-prep: {e}", file=sys.stderr)
+        return 3
+    backup = archive.snapshot_tasks()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text("".join(new_lines), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    print(
+        f"tasks-prep: 已生成 {len(additions)} 条每日固定项" + (f"（底稿 {backup.name}）" if backup else ""),
+        file=sys.stderr,
+    )
+    today_span = _tasks_section(new_lines, _TASKS_TODAY_HEADING)
+    if today_span:
+        count = sum(
+            1
+            for line in new_lines[today_span[0] : today_span[1]]
+            if line.strip().startswith(("- [ ]", "* [ ]"))
+        )
+        if count > 12:
+            print(f"tasks-prep: Today 已有 {count} 条，超过 12 条建议上限（未截断）", file=sys.stderr)
+    return 0
+
+
+def _today_for_tasks() -> date:
+    """tasks-prep 的默认日期：跟 RTC 的运行时时区走，不跟服务器 UTC。"""
+    try:
+        return now_for(load_routine()).date()
+    except (Validation, OSError, ValueError, TypeError):
+        return date.today()
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="rtc", description="RTC-kit 确定性核心")
     p.add_argument("--workspace", default=None)
@@ -4380,6 +4603,11 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("plan", help="生成今天账本；默认顺手预排明天")
     sp.add_argument("--now")
     sp.add_argument("--force", action="store_true")
+    sp.add_argument(
+        "--reset-ringing",
+        action="store_true",
+        help="配合 --force：把正在响的窗口重置成新计划（会重新计数，慎用）",
+    )
     sp.add_argument("--for-date", help="只预排指定日期（只能是明天）")
     sp.set_defaults(func=cmd_plan)
 
@@ -4411,6 +4639,11 @@ def main(argv: list[str] | None = None) -> int:
 
     stt = sub.add_parser("touch-tasks", help="改 tasks.md 之前先留底稿（内容没变就不写）")
     stt.set_defaults(func=archive.cmd_touch_tasks)
+
+    stp = sub.add_parser("tasks-prep", help="把 tasks.md 的每日固定模板落成当天 Today 实例")
+    stp.add_argument("--date", help="生成哪一天 YYYY-MM-DD（默认按运行时区取今天）")
+    stp.add_argument("--dry-run", action="store_true", help="只打印将插入的行，不落盘")
+    stp.set_defaults(func=cmd_tasks_prep)
 
     sdl = sub.add_parser("delivery", help="查投递回执：某天到底发出去没有")
     sdl.add_argument("--date", help="YYYY-MM-DD（默认今天）")
@@ -4546,6 +4779,24 @@ def main(argv: list[str] | None = None) -> int:
         help="显式覆盖响铃次数（需与窗口算术一致）",
     )
     saw.add_argument("--ack", action="append", help="确认词，可重复")
+    saw.add_argument(
+        "--checklist",
+        action="append",
+        help="清单项，可重复；写入 window.checklist（不再手改 routines.json）",
+    )
+    checklist_mode = saw.add_mutually_exclusive_group()
+    checklist_mode.add_argument(
+        "--checklist-repeat",
+        dest="checklist_repeat",
+        action="store_true",
+        help="清单按 start/end/interval 重复响，直到勾完（默认：一天只响一次）",
+    )
+    checklist_mode.add_argument(
+        "--checklist-once",
+        dest="checklist_once",
+        action="store_true",
+        help="把已有清单窗口改回一天只响一次",
+    )
     saw.add_argument("--valid-from", dest="valid_from", help="生效日期 YYYY-MM-DD")
     saw.add_argument("--valid-until", dest="valid_until", help="失效日期 YYYY-MM-DD")
     saw.add_argument(

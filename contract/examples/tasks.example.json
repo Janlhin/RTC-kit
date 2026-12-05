@@ -21,6 +21,21 @@
     },
     { "id": "due", "title": "待安排（有日期）", "tasks": [] },
     { "id": "backlog", "title": "待安排（没日期）", "tasks": [] },
-    { "id": "recurring", "title": "每天固定", "tasks": [] }
+    {
+      "id": "recurring",
+      "title": "每天固定",
+      "tasks": [
+        {
+          "id": "td-daily-example-daily",
+          "title": "示例：每天固定做的一件事",
+          "state": "open",
+          "owner": "principal",
+          "due": null,
+          "completedAt": null,
+          "note": null,
+          "dependsOnExternalReply": false
+        }
+      ]
+    }
   ]
 }

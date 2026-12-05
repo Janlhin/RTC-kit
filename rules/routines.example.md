@@ -258,6 +258,11 @@ dueDate+2 ──→ 之后            永不生成（不是「还没到」，是
 
 窗口加 `checklist` 就是一份要逐项打勾的单子。到点提醒会把整张单子发给你，并标出还剩几项。
 
+**默认仍是一天只响一次**（旧配置升级后不会被改成一天响十几次）。只有显式加
+`"checklistRepeat": true`，才会按 `start` / `end` / `intervalMin` 的节奏重复问，
+直到清单全部勾完；此时 `expectFires` 必须等于算术次数（CLI 的
+`--checklist-repeat` 会自动算，`--checklist-once` 是默认值）。
+
 ```
 {
   "id": "pack",

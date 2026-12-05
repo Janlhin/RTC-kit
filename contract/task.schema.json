@@ -21,7 +21,10 @@
       "additionalProperties": false,
       "required": ["id", "title", "tasks"],
       "properties": {
-        "id": { "enum": ["today", "due", "backlog", "recurring"] },
+        "id": {
+          "enum": ["today", "due", "backlog", "recurring"],
+          "description": "today=今天；due=待安排（有日期）；backlog=待安排（没日期）；recurring=每日固定模板（td-daily-slug，日切生成当天实例）"
+        },
         "title": { "type": "string" },
         "maxItems": { "type": "integer", "minimum": 1, "description": "例如 today 建议 12，超了说明排序没做" },
         "tasks": { "type": "array", "items": { "$ref": "#/$defs/task" } }
@@ -34,8 +37,8 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^td-[0-9]{8}(-[0-9]{4})?-[a-z0-9-]+$",
-          "description": "td-YYYYMMDD-HHMM-slug。有约定时刻时带 HHMM（本地 24h，如 0900）；无约定时刻则省略 HHMM，只留创建日 YYYYMMDD。0000 不得用作无时刻占位。ID 仅为稳定引用，不参与运行时匹配。"
+          "pattern": "^(?:td-[0-9]{8}(?:-[0-9]{4})?-[a-z0-9-]+|td-daily-[a-z0-9-]+)$",
+          "description": "普通任务：td-YYYYMMDD-HHMM-slug / td-YYYYMMDD-slug。每日固定模板：td-daily-slug（不写日期，跨日稳定；日切生成 td-YYYYMMDD-daily-slug 的当天实例）。ID 仅为稳定引用，不参与运行时匹配。"
         },
         "title": { "type": "string" },
         "state": { "enum": ["open", "done", "skipped"], "description": "渲染为 [ ] / [x] / [~]" },

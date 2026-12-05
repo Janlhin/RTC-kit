@@ -40,6 +40,7 @@ python rtc.py --workspace <dir> ack      # 写入确认
 python rtc.py --workspace <dir> status   # 人读 / --json 机器读
 python rtc.py --workspace <dir> metrics  # sync / report / schedule
 python rtc.py --workspace <dir> check --window <ID> --item <名称或序号>   # 清单打勾
+python rtc.py --workspace <dir> tasks-prep [--date YYYY-MM-DD]  # 每日固定模板 → 当天 Today 实例
 python rtc.py --workspace <dir> schedule 2026-12-15      # 查那天的详细日程（含执行结果）
 python rtc.py --workspace <dir> schedule --month 2026-12 # 那个月的概览
 python rtc.py --workspace <dir> history  2026-12-15      # 查那天的执行结果

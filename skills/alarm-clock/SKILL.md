@@ -133,6 +133,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
   --id <id> --label "<文案>" --start HH:MM --end HH:MM [--interval <分钟>] \
   [--ack "<确认词>"] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
   [--format report|report-fallback|summary|follow|none] [--expect-fires N] \
+  [--checklist "<清单项>" ...] [--checklist-repeat | --checklist-once] \
   [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
 ```
 
@@ -152,6 +153,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
 
 - 日期只走 `--date`（配 `--oneoff`），**绝不写进 `--start`**——`--start` 只认 `HH:MM`，写 `"2026-11-20 09:00"` 会被判坏窗口、整天不响
 - `--oneoff` 固定 `expectFires=1`（`schedule` 会标 `[一次性]`）；不写 `--oneoff` 的窗口照算术算次数，不静默改语义
+- 带清单的窗口用 `--checklist "项"`（可重复）随命令写入；默认仍是一天只响一次。用户明确要「每小时问一次，直到勾完」时加 `--checklist-repeat`，此时 `expectFires` 按 `start/end/interval` 算术计算
 - 一次性窗口可省略 `--interval`（间隔对「只响一次」没有意义，默认 1）
 - 不带 `--update` 时，同 id 已存在会以退出码 `4` 拒绝；要改就加 `--update`（字段级合并，没提到的字段保留）
 - `--dry-run` 只打印将写入的窗口，不落盘
@@ -266,11 +268,7 @@ python {{CODE_DIR}}/rtc_once.py 15:00 "用户说的事" --workspace {{WORKSPACE_
 
 窗口带清单字段就是一份要逐项打勾的单子。到点提醒会把整张单子发给你，并标出还剩几项。
 
-**清单只能在时刻表里预先写好（由维护者加），你不能自建。** 用户说「帮我列个出门清单提醒」时：
-
-> 清单类提醒现在需要我在配置里加一行，你说说要带哪几项？我记下来，等下一次配置时加上。
-
-把它记进 `{{WORKSPACE_DIR}}/errors.md`，别为了「先应付一下」去手写 `routines.json`。
+**清单可以随 `add-window` 一起写入，不要手改 `routines.json`。** 用户说「帮我列个出门清单提醒」时，先确认要带哪几项，再用 `--checklist`（可重复）建窗口；已有窗口补清单用 `--update` + `--checklist`。默认清单窗口一天只响一次；用户明确要按小时/按窗口节奏反复问，再加 `--checklist-repeat`。
 
 用户勾掉一项时跑命令：
 
