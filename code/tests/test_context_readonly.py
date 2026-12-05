@@ -15,4 +15,3 @@ class TestContextNoWrites(RtcCase):
         self.assertIn("[RTC 告警]", out)
         after = {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
-
