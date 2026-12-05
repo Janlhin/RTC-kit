@@ -369,39 +369,39 @@ def sync_all(now: datetime | None = None, provider: str | None = None) -> list[s
         lines.extend(f"{c['provider']} {c['repo']}: git 不可用，先装 git" for c in targets)
         return lines
 
-    members = archive.archive_members()
-    if not members:
-        lines.extend(f"{c['provider']} {c['repo']}: 工作区没有可归档的档案，已跳过" for c in targets)
-        return lines
+    with archive.archive_members() as members:
+        if not members:
+            lines.extend(f"{c['provider']} {c['repo']}: 工作区没有可归档的档案，已跳过" for c in targets)
+            return lines
 
-    root = mirror_root()
-    previous = {r.get("key"): r for r in (load_state().get("results") or []) if isinstance(r, dict)}
-    results: dict[str, dict[str, Any]] = {}
-    for cfg in configs:
-        old = previous.get(cfg["key"], {})
-        if not cfg["enabled"] or (provider and cfg["provider"] != provider):
-            rec = dict(old)
-            rec.update(
-                key=cfg["key"],
-                provider=cfg["provider"],
-                repo=cfg["repo"],
-                branch=cfg["branch"],
-                path=cfg["path"],
-                status="disabled" if not cfg["enabled"] else rec.get("status", "skipped"),
-            )
+        root = mirror_root()
+        previous = {r.get("key"): r for r in (load_state().get("results") or []) if isinstance(r, dict)}
+        results: dict[str, dict[str, Any]] = {}
+        for cfg in configs:
+            old = previous.get(cfg["key"], {})
+            if not cfg["enabled"] or (provider and cfg["provider"] != provider):
+                rec = dict(old)
+                rec.update(
+                    key=cfg["key"],
+                    provider=cfg["provider"],
+                    repo=cfg["repo"],
+                    branch=cfg["branch"],
+                    path=cfg["path"],
+                    status="disabled" if not cfg["enabled"] else rec.get("status", "skipped"),
+                )
+                results[cfg["key"]] = rec
+                continue
+            rec, line = _sync_one(cfg, root, members, now.date().isoformat(), now)
+            if line:
+                lines.append(line)
+            # 最后一次成功的时间与 sha 跨次保留：今天失败不等于昨天的副本不存在。
+            if rec["status"] == "ok":
+                rec["last_ok_at"] = now.isoformat(timespec="seconds")
+                rec["last_ok_sha"] = rec["sha"]
+            else:
+                rec["last_ok_at"] = old.get("last_ok_at")
+                rec["last_ok_sha"] = old.get("last_ok_sha")
             results[cfg["key"]] = rec
-            continue
-        rec, line = _sync_one(cfg, root, members, now.date().isoformat(), now)
-        if line:
-            lines.append(line)
-        # 最后一次成功的时间与 sha 跨次保留：今天失败不等于昨天的副本不存在。
-        if rec["status"] == "ok":
-            rec["last_ok_at"] = now.isoformat(timespec="seconds")
-            rec["last_ok_sha"] = rec["sha"]
-        else:
-            rec["last_ok_at"] = old.get("last_ok_at")
-            rec["last_ok_sha"] = old.get("last_ok_sha")
-        results[cfg["key"]] = rec
 
     state = {"at": now.isoformat(timespec="seconds"), "results": [results[k] for k in sorted(results)]}
     try:
@@ -421,7 +421,9 @@ def dry_run_plan(provider: str | None = None) -> list[str]:
     if not targets:
         lines.append("remote-sync: [dry-run] 没有启用的远端（检查 rules/backup.json 的 remotes 段）")
         return lines
-    members = archive.archive_members()
+    members_count = 0
+    with archive.archive_members() as members:
+        members_count = len(members)
     day = datetime.now().astimezone().date().isoformat()
     for cfg in targets:
         mirror = _mirror_dir(cfg, mirror_root())
@@ -431,7 +433,7 @@ def dry_run_plan(provider: str | None = None) -> list[str]:
             f"(branch={cfg['branch']}, path={cfg['path']}, token_env={cfg['token_env']}={present})"
         )
         lines.append(
-            f"remote-sync: [dry-run]   镜像 {mirror / cfg['path'] / day}，归档 {len(members)} 个文件"
+            f"remote-sync: [dry-run]   镜像 {mirror / cfg['path'] / day}，归档 {members_count} 个文件"
         )
     lines.append("remote-sync: [dry-run] 不会 commit / push，也不会写状态文件")
     return lines

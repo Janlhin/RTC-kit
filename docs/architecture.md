@@ -178,6 +178,12 @@ cron（no-agent）
 | L2 事件台账    | `calendar/<YYYY>.ics`            | 迁移工具 / 后续事件写路径       | **唯一真相（RFC 5545，跨代可读）** |
 | 事件 SQL 索引  | `state/calendar-index.db`         | `rtc_calindex.rebuild` 从 `.ics` 灌入 | **派生索引，可删可重建** |
 
+> 上表是**数据层设计**。安装器默认会把三层都打开：本地多盘 zip、本地 Git 镜像
+> （有第二块盘时）、`calendar/*.ics` 迁移；`history.db` / `metrics.db` 在首次
+> `plan` / `due` 时自动生成。Git 的异地 `remotes` 仍要自己填，默认只做本地提交。
+> 没有第二块盘时 zip 与 Git 会明确跳过，不会伪装成备份。细节见
+> [troubleshooting.md](troubleshooting.md) §7。
+
 四条硬规则：
 
 

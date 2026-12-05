@@ -16,7 +16,8 @@
 失败合并成备份那一行提示。
 
 归档内容与 zip 完全一样（`archive_members()`：白名单 `BACKUP_FILES` + `state/schedule/*.json`
-+ 程序自己写的三类 `state/backups/*`），推到仓库的 `<path>/<日期>/` 下，例如
++ `calendar/**/*.ics` + `state/history.db` 的 SQLite 一致性快照 + 程序自己写的三类
+`state/backups/*`），推到仓库的 `<path>/<日期>/` 下，例如
 `archive/2026-12-03/rules/routines.json`。天数目录保证幂等——内容没变且没有未推送 commit 时
 不 commit、不 push；若上一次 push 失败，即使内容没变也会重试那笔未发送的 commit。
 

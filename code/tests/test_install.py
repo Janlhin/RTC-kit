@@ -22,6 +22,7 @@ import unittest
 from argparse import Namespace
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -57,6 +58,12 @@ class TestSubstituteSkill(unittest.TestCase):
 
 
 class TestInstallRun(unittest.TestCase):
+    def setUp(self):
+        # 安装器默认会挑 D:/E: 当备份盘；单测里必须隔离，不能往真实盘写。
+        self._drive_patch = mock.patch.object(install, "backup_targets_for", return_value=[])
+        self._drive_patch.start()
+        self.addCleanup(self._drive_patch.stop)
+
     def test_rejects_bad_tz_offset(self):
         """--tz-offset 必须形如 ±HH:MM 且在 ±14:00 内，坏值在写任何文件前拒绝。"""
         base = Path(tempfile.mkdtemp(prefix="rtc-badtz-"))
@@ -88,6 +95,8 @@ class TestInstallRun(unittest.TestCase):
             tz_offset="+08:00",
             dry_run=False,
             setup_cron=False,
+            no_ics=False,
+            no_git=False,
         )
         with contextlib.redirect_stdout(io.StringIO()):
             rc = install.run(args)
@@ -121,6 +130,8 @@ class TestInstallRun(unittest.TestCase):
             tz_offset="+08:00",
             dry_run=False,
             setup_cron=False,
+            no_ics=False,
+            no_git=False,
         )
         with contextlib.redirect_stdout(io.StringIO()):
             rc = install.run(args)
@@ -141,6 +152,8 @@ class TestInstallRun(unittest.TestCase):
             tz_offset="+08:00",
             dry_run=False,
             setup_cron=False,
+            no_ics=False,
+            no_git=False,
         )
         with contextlib.redirect_stdout(io.StringIO()):
             install.run(args)
@@ -165,6 +178,8 @@ class TestInstallRun(unittest.TestCase):
             tz_offset="+08:00",
             dry_run=False,
             setup_cron=False,
+            no_ics=False,
+            no_git=False,
         )
         with contextlib.redirect_stdout(io.StringIO()):
             rc = install.run(args)
@@ -201,6 +216,13 @@ class TestInstallRun(unittest.TestCase):
 class TestScaffoldWorkspace(unittest.TestCase):
     """装完就得是一个「能跑」的工作区，而不是让用户面对空白模板。"""
 
+    def setUp(self):
+        # 单测跑在开发者真实机器上：绝不因为「默认备份」往 D:/E: 写测试文件。
+        # 需要第二块盘的用例自己再 patch 一个假目标。
+        self._drive_patch = mock.patch.object(install, "backup_targets_for", return_value=[])
+        self._drive_patch.start()
+        self.addCleanup(self._drive_patch.stop)
+
     def _base(self):
         base = Path(tempfile.mkdtemp(prefix="rtc-scaf-"))
         self.base = base
@@ -212,6 +234,8 @@ class TestScaffoldWorkspace(unittest.TestCase):
             tz_offset="+08:00",
             dry_run=False,
             setup_cron=False,
+            no_ics=False,
+            no_git=False,
         )
 
     def _run(self, args):
@@ -246,6 +270,47 @@ class TestScaffoldWorkspace(unittest.TestCase):
             self.assertTrue(path.read_text(encoding="utf-8").strip(), f"{rel} 是空的")
         agents = (ws / "AGENTS.md").read_text(encoding="utf-8")
         self.assertEqual(install.remaining_placeholders(agents), [], "AGENTS.md 里的路径占位符应当被填死")
+
+        # 默认数据层：ICS 必须在安装时就迁好，不是等用户再记一条命令。
+        ics_files = list((ws / "calendar").glob("*.ics"))
+        self.assertTrue(ics_files, "默认安装没有生成 calendar/*.ics")
+        self.assertTrue((ws / "state" / "events.json").is_file(), "迁移后没有影子账本")
+
+    def test_default_git_mirror_is_configured(self):
+        """有第二块盘时，默认就写本地 Git 镜像；没有远端也不该假装 push。"""
+        args = self._base()
+        fake_target = str(Path(args.workspace).parent / "D-drive" / "RTC-Backup")
+        with mock.patch.object(install, "backup_targets_for", return_value=[fake_target]):
+            self._run(args)
+        cfg = json.loads((Path(args.workspace) / "rules" / "backup.json").read_text(encoding="utf-8"))
+        git = cfg["git"]
+        self.assertTrue(git["dir"].endswith("git-archive"), git)
+        self.assertEqual(git["remotes"], [], "默认只做本地镜像，不能假装有异地远端")
+
+    def test_no_ics_and_no_git_are_opt_out(self):
+        args = self._base()
+        args.no_ics = True
+        args.no_git = True
+        self._run(args)
+        ws = Path(args.workspace)
+        self.assertFalse((ws / "calendar").exists(), "--no-ics 仍生成了 calendar/")
+        cfg = json.loads((ws / "rules" / "backup.json").read_text(encoding="utf-8"))
+        self.assertNotIn("git", cfg, "--no-git 仍写了 git 段")
+
+    def test_old_backup_config_gets_git_backfilled(self):
+        """老安装器的 backup.json 没有 git 段，重装时要补上，但不能动用户已有值。"""
+        base = Path(self._base().workspace).parent
+        ws = base / "ws"
+        (ws / "rules").mkdir(parents=True)
+        old = {"targets": [str(base / "E-drive" / "RTC-Backup")], "keep": 7, "cloud": None}
+        (ws / "rules" / "backup.json").write_text(json.dumps(old), encoding="utf-8")
+        with mock.patch.object(install, "backup_targets_for", return_value=old["targets"]):
+            added = install.ensure_backup_defaults(ws, dry_run=False, no_git=False)
+        cfg = json.loads((ws / "rules" / "backup.json").read_text(encoding="utf-8"))
+        self.assertIn("git", added)
+        self.assertEqual(cfg["keep"], 7, "补默认层不能改用户已有的 keep")
+        self.assertEqual(cfg["targets"], old["targets"], "补默认层不能改用户已有的 targets")
+        self.assertTrue(cfg["git"]["dir"].endswith("git-archive"), cfg)
 
     def test_default_routine_actually_plans(self):
         args = self._base()

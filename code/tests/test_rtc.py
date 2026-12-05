@@ -4738,10 +4738,38 @@ class TestGitArchive(RtcCase):
         )
         return vault
 
+    def test_commits_locally_without_remote(self):
+        """默认 Git 层没有异地远端：本地提交要成功，且不能假装 push。"""
+        vault = self.ws.parent / f"vault-local-{self.ws.name}"
+        self.addCleanup(shutil.rmtree, vault, True)
+        (self.ws / "rules" / "backup.json").write_text(
+            json.dumps({"targets": [], "keep": 30, "git": {"dir": str(vault), "remotes": []}}),
+            encoding="utf-8",
+        )
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-11-16T08:00:00+08:00")
+
+        rc, out, err = self.cli("gitarchive")
+        self.assertEqual(rc, 0, f"{out} {err}")
+        self.assertIn("已提交到本地镜像", out, out)
+        rc, out, err = self.cli("status")
+        self.assertIn("git 已提交", out, out)
+        log = subprocess.run(
+            ["git", "-C", str(vault), "log", "--oneline"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertIn("archive 2026-11-16", log.stdout, "本地镜像没有收到提交")
+
     def test_commits_and_pushes_today_archive(self):
         bare = self._bare()
         self._config(bare)
         self.write_routine(base_routine())
+        (self.ws / "calendar").mkdir()
+        (self.ws / "calendar" / "2026.ics").write_bytes(
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+        )
         self.cli("plan", now="2026-11-16T08:00:00+08:00")
 
         rc, out, err = self.cli("gitarchive")
@@ -4762,6 +4790,8 @@ class TestGitArchive(RtcCase):
         )
         self.assertIn("rules/routines.json", tree.stdout)
         self.assertIn("state/alarms.json", tree.stdout)
+        self.assertIn("calendar/2026.ics", tree.stdout)
+        self.assertIn("state/history.db", tree.stdout)
 
         # 再跑一次：没有变化就不该再产生提交，也不该报错
         rc2, out2, _ = self.cli("gitarchive")

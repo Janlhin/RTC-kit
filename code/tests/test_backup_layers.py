@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -75,6 +77,55 @@ class BackupLayerCase(unittest.TestCase):
         targets, keep = archive.backup_config()
         self.assertEqual(targets, [])
         self.assertGreater(keep, 0)
+
+    def test_archive_includes_l2_truth_and_audit(self):
+        """L2 的 .ics / history.db / audit.jsonl / events.json 必须进同一个 zip。
+
+        实机缺口：备份白名单停在旧账本，calendar/ 与 L2 数据一直没被收走；
+        本用例把「哪些是真相」钉死在回归里，避免下次再漏。
+        """
+        calendar = self.ws / "calendar"
+        calendar.mkdir()
+        (calendar / "2026.ics").write_bytes(b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n")
+        (self.ws / "state" / "audit.jsonl").write_text('{"action":"plan","target":"-"}\n', encoding="utf-8")
+        (self.ws / "state" / "events.json").write_text('{"events":[]}\n', encoding="utf-8")
+
+        history = self.ws / "state" / "history.db"
+        con = sqlite3.connect(history)
+        self.addCleanup(con.close)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.execute("CREATE TABLE probe (value TEXT)")
+        con.execute("INSERT INTO probe VALUES ('wal-only')")
+        con.commit()
+        self.assertTrue(Path(str(history) + "-wal").exists(), "测试前提：WAL 里必须还有未 checkpoint 的数据")
+
+        target = Path(tempfile.mkdtemp(prefix="rtc-bk-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        written, existing, errors = archive.backup_now([target], 30, "2026-12-05")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(written), 1)
+        self.assertEqual(existing, [])
+
+        with zipfile.ZipFile(written[0]) as z:
+            names = set(z.namelist())
+            for rel in (
+                "calendar/2026.ics",
+                "state/history.db",
+                "state/audit.jsonl",
+                "state/events.json",
+            ):
+                self.assertIn(rel, names, f"{rel} 不在备份里")
+            snapshot = target / "history.snapshot.db"
+            snapshot.write_bytes(z.read("state/history.db"))
+
+        # 不是只把主文件塞进去：WAL 里那条也要在快照里读得到。
+        restored = sqlite3.connect(snapshot)
+        try:
+            value = restored.execute("SELECT value FROM probe").fetchone()[0]
+        finally:
+            restored.close()
+        self.assertEqual(value, "wal-only")
 
 
 if __name__ == "__main__":
