@@ -514,7 +514,57 @@ def _backup_line(backup: dict[str, Any] | None) -> str:
     return f"  备份  {at}  本地 {written} 处 · {git} · 最近无错误"
 
 
+_WEEKDAY_CN = "一二三四五六日"
+_CONTEXT_RULE = "当前时间只以本行为准；禁止从对话历史、日志、归档推断日期或时刻"
+
+
+def now_context(args: argparse.Namespace) -> int:
+    """打印「每轮注入模型上下文」的权威时间块（只读，账本坏了也要答得出时间）。
+
+    宿主约定：**每一轮** user 消息之前，把本函数的 stdout 作为 system 消息插在
+    历史之后、最后一条 user 之前（issue #143）。放在会话开头注一次不算数——
+    重启后历史里的旧日期会盖过它，模型就把昨天当今天。
+    """
+    warnings: list[str] = []
+    try:
+        routine: dict[str, Any] = core.load_routine(read_only=True)
+    except core.Validation as e:
+        routine = {}
+        warnings.append(f"作息读不出来（{e}），时区按默认 {core.DEFAULT_OFFSET}")
+    tz = core.resolve_tz(routine)
+    now = core.parse_iso(args.now, tz) if args.now else datetime.now(tz)
+    try:
+        state = core.load_state()
+    except core.Validation as e:
+        state = None
+        warnings.append(f"提醒账本读不出来（{e}）：时间照答，计划部分不可用")
+    plan_date = str((state or {}).get("planDate") or "")
+    today = now.date().isoformat()
+    stale = bool(plan_date) and plan_date != today
+    kind = core.plan_kind(now.date(), routine) if routine else "unknown"
+    head = " · ".join(
+        [
+            f"[RTC 时间] {now.isoformat()} 周{_WEEKDAY_CN[now.weekday()]}",
+            f"planDate={plan_date or '无账本'}{'（已过期）' if stale else ''}",
+            f"planKind={kind}",
+            f"时区 {core.zone_label(routine)}",
+        ]
+    )
+    print(head)
+    if stale:
+        print(
+            f"[RTC 跨日] 上次会话 planDate={plan_date}，今天已是 {today}："
+            "先跑 rtc plan（或 rtc due --bootstrap）再答日程"
+        )
+    for w in warnings:
+        print(f"[RTC 告警] {w}")
+    print(f"[RTC 规则] {_CONTEXT_RULE}")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
+    if getattr(args, "context", False):
+        return now_context(args)
     routine = core.load_routine()
     state = core.load_state()
     if not state:

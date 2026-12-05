@@ -6278,5 +6278,60 @@ class TestOldConfigUnchanged(RtcCase):
         self.assertNotIn("截止前", out)
 
 
+class TestNowContext(RtcCase):
+    """每轮权威时间注入（issue #143）：重启后不许拿历史里的旧日期当今天。"""
+
+    def setUp(self):
+        super().setUp()
+        self.write_routine(base_routine())
+
+    def test_context_reports_now_and_plan(self):
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        rc, out, err = self.cli("status", "--context", now="2026-12-05T09:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("2026-12-05T09:30:00+08:00", out)
+        self.assertIn("周六", out, "注入必须带星期，模型不能自己数")
+        self.assertIn("planDate=2026-12-05", out)
+        self.assertIn("planKind=weekend", out)
+        self.assertIn("禁止从对话历史", out, "注入必须附硬规则，否则历史旧日期照样能盖过它")
+        self.assertNotIn("跨日", out, "账本不是今天的才提示跨日")
+
+    def test_cross_day_notice_when_ledger_stale(self):
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        rc, out, err = self.cli("status", "--context", now="2026-12-06T09:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("planDate=2026-12-05（已过期）", out)
+        self.assertIn("[RTC 跨日]", out)
+        self.assertIn("今天已是 2026-12-06", out)
+
+    def test_context_without_ledger_still_answers_time(self):
+        rc, out, err = self.cli("status", "--context", now="2026-12-05T09:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("planDate=无账本", out)
+        self.assertIn("2026-12-05T09:00:00+08:00", out)
+
+    def test_context_with_corrupt_ledger_still_answers_time(self):
+        bad = self.ws / "state" / "alarms.json"
+        bad.write_text("{ broken", encoding="utf-8")
+        rc, out, err = self.cli("status", "--context", now="2026-12-05T09:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("2026-12-05T09:00:00+08:00", out)
+        self.assertIn("[RTC 告警]", out, "账本坏了要显式标注计划不可用，不能静默冒充有效计划")
+        self.assertEqual(bad.read_text(encoding="utf-8"), "{ broken", "坏账本原样保留，注入不许顺手修")
+
+    def test_context_is_read_only(self):
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        before = (self.ws / "state" / "alarms.json").read_text(encoding="utf-8")
+        self.cli("status", "--context", now="2026-12-05T23:59:00+08:00")
+        after = (self.ws / "state" / "alarms.json").read_text(encoding="utf-8")
+        self.assertEqual(before, after, "每轮都要跑的命令，绝不能写账本")
+
+    def test_context_and_json_are_mutually_exclusive(self):
+        rc, out, err = self.cli("status", "--context", "--json", now="2026-12-05T09:00:00+08:00")
+        self.assertEqual(rc, 2, "两种输出格式同时给必须由 argparse 拒绝，不能按参数出现顺序静默取其一")
+        self.assertIn("not allowed with", err)
+        self.assertNotIn("[RTC 时间]", out, "拒绝时不该已经打印了注入块")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
