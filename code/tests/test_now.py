@@ -99,7 +99,7 @@ class TestNow(RtcCase):
     def test_corrupt_ledger_still_answers_time_with_plan_unavailable(self):
         """账本坏了也要答时间：显式标 plan.available=false，且绝不篡改损坏文件。"""
         self.write_routine(base_routine())
-        bad = '{oops'
+        bad = "{oops"
         ledger = self.ws / "state" / "alarms.json"
         ledger.write_text(bad, encoding="utf-8")
         rc, out, err = self.cli("now", "--json", now="2026-11-29T15:00:00+08:00")
