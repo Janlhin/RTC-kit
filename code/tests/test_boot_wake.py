@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""issue #104 回归：重启唤醒素材命令（rtc_wake.py）。
+"""issue #104 回归：开机钩子生成物 + 重启唤醒素材命令。
 
-覆盖：健康运行静默；停摆后出素材；同一停摆幂等；bootstrap 接力身份；对账分支；
-损坏标记按空处理。
+覆盖：
+- ``install.py --boot-hook`` 生成钩子生成物（顺序固定、占位符填死、无残留）；
+- 健康运行 wake 静默；停摆后 wake 出素材；同一停摆幂等不重复喂；
+- 真跑生成的 pwsh 钩子脚本（指向临时 workspace），记录退出码与输出。
 
 运行：
     python -m unittest discover -s code/tests -p "test_boot_wake.py"
@@ -10,13 +12,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from argparse import Namespace
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -25,8 +32,35 @@ sys.path.insert(0, str(REPO / "code"))
 import rtc_wake as wake_mod  # noqa: E402
 from test_rtc import RtcCase, base_routine  # noqa: E402
 
+import install  # noqa: E402
+
+RTC = REPO / "code" / "rtc.py"
 WAKE = REPO / "code" / "rtc_wake.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+
+
+def _install(ws: Path, scripts: Path, skills: Path, *, boot_hook: bool) -> tuple[int, str]:
+    args = Namespace(
+        workspace=str(ws),
+        harness_scripts_dir=str(scripts),
+        harness_skills_dir=str(skills),
+        code_src=None,
+        tz_offset="+08:00",
+        dry_run=False,
+        setup_cron=False,
+        no_ics=True,
+        no_git=True,
+        force=False,
+        with_host=False,
+        smoke=False,
+        smoke_wait=1,
+        skills_category="rtc",
+        boot_hook=boot_hook,
+    )
+    out = io.StringIO()
+    with mock.patch.object(install, "backup_targets_for", return_value=[]), contextlib.redirect_stdout(out):
+        rc = install.run(args)
+    return rc, out.getvalue()
 
 
 def run_wake(ws: Path, now: str | None = None) -> tuple[int, str, str]:
@@ -109,6 +143,72 @@ class TestWakeMaterial(RtcCase):
         rc, out, err = run_wake(self.ws, now="2026-11-11T09:00:00+08:00")
         self.assertEqual(rc, 0, err)
         self.assertIn("重启唤醒素材", out, "损坏标记按空处理，不该把素材吞掉")
+
+
+class TestBootHookArtifacts(RtcCase):
+    def test_hook_generated_with_order_and_no_placeholders(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-i104-art-"))
+        ws, scripts, skills = base / "ws", base / "scripts", base / "skills"
+        rc, out = _install(ws, scripts, skills, boot_hook=True)
+        self.assertEqual(rc, 0, out)
+
+        ps1 = ws / "hooks" / "rtc-boot-wake.ps1"
+        self.assertTrue(ps1.is_file(), "--boot-hook 应生成启动脚本")
+        text = ps1.read_text(encoding="utf-8")
+        bootstrap_idx = text.index("due --bootstrap")
+        wake_idx = text.index("rtc_wake.py")
+        self.assertLess(bootstrap_idx, wake_idx, "钩子必须先 bootstrap 后 wake")
+        self.assertEqual(install.remaining_placeholders(text), [], "脚本里不该留路径占位符")
+
+        schtasks = (ws / "hooks" / "rtc-boot-wake.schtasks.txt").read_text(encoding="utf-8")
+        self.assertIn("rtc-boot-wake.ps1", schtasks)
+        self.assertEqual(install.remaining_placeholders(schtasks), [])
+
+        unit = (ws / "hooks" / "rtc-boot-wake.service").read_text(encoding="utf-8")
+        self.assertIn("due --bootstrap", unit)
+        self.assertIn("rtc_wake.py", unit)
+        self.assertEqual(install.remaining_placeholders(unit), [])
+
+    def test_without_flag_no_hook_dir(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-i104-noflag-"))
+        ws, scripts, skills = base / "ws", base / "scripts", base / "skills"
+        rc, _ = _install(ws, scripts, skills, boot_hook=False)
+        self.assertEqual(rc, 0)
+        self.assertFalse((ws / "hooks").exists(), "默认关：不开 --boot-hook 不该生成钩子目录")
+
+
+class TestHookScriptRealRun(RtcCase):
+    def test_generated_hook_runs_against_temp_workspace(self):
+        base = Path(tempfile.mkdtemp(prefix="rtc-i104-e2e-"))
+        ws, scripts, skills = base / "ws", base / "scripts", base / "skills"
+        rc, out = _install(ws, scripts, skills, boot_hook=True)
+        self.assertEqual(rc, 0, out)
+
+        env = dict(ENV)
+        # 钩子脚本里裸 `python` 按 PATH 解析；这里把同一份解释器排到最前，保证真跑通
+        env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+        for cmd in (
+            [str(RTC), "--workspace", str(ws), "plan", "--now", "2026-11-16T06:00:00+08:00"],
+            [str(RTC), "--workspace", str(ws), "due", "--now", "2026-11-16T06:05:00+08:00"],
+        ):
+            prep = subprocess.run([sys.executable] + cmd, capture_output=True, text=True, env=env)
+            self.assertEqual(prep.returncode, 0, f"{cmd}\n{prep.stderr[-400:]}")
+
+        ps1 = ws / "hooks" / "rtc-boot-wake.ps1"
+        proc = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-File", str(ps1)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        # 命令原文（脚本路径）+ 退出码 + 输出都留在本用例日志里
+        self.assertEqual(
+            proc.returncode, 0, f"钩子脚本退出非 0：\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+        hb = json.loads((ws / "state" / "heartbeat.json").read_text(encoding="utf-8"))
+        self.assertIn("attemptAt", hb, "bootstrap 真的跑过才会刷新心跳")
 
 
 if __name__ == "__main__":
