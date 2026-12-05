@@ -480,8 +480,15 @@ def run(args: argparse.Namespace) -> int:
 
     # --tz-offset 会拼进 shell 命令；只接受 +HH:MM / -HH:MM，避免命令注入。
     tz_match = re.fullmatch(r"([+-])(\d{2}):(\d{2})", str(args.tz_offset))
-    if not tz_match or int(tz_match.group(2)) > 14 or int(tz_match.group(3)) > 59:
-        print(f"[install] --tz-offset 应为 +HH:MM 或 -HH:MM，收到 {args.tz_offset!r}", file=sys.stderr)
+    if tz_match:
+        tz_hour, tz_minute = int(tz_match.group(2)), int(tz_match.group(3))
+    else:
+        tz_hour = tz_minute = -1
+    if not tz_match or tz_hour > 14 or tz_minute > 59 or (tz_hour == 14 and tz_minute):
+        print(
+            f"[install] --tz-offset 应为 +HH:MM 或 -HH:MM（最大 ±14:00），收到 {args.tz_offset!r}",
+            file=sys.stderr,
+        )
         return 3
 
     print(f"[install] repo          = {repo}")

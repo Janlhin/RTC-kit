@@ -60,7 +60,7 @@ class TestInstallRun(unittest.TestCase):
     def test_rejects_bad_tz_offset(self):
         """--tz-offset 必须形如 ±HH:MM 且在 ±14:00 内，坏值在写任何文件前拒绝。"""
         base = Path(tempfile.mkdtemp(prefix="rtc-badtz-"))
-        for bad in ("8:00", "+8:00", "+15:00", "+08:60", "0800"):
+        for bad in ("8:00", "+8:00", "+15:00", "+14:30", "+08:60", "0800"):
             with self.subTest(bad=bad):
                 args = Namespace(
                     workspace=str(base / "ws"),
