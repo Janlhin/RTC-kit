@@ -4925,6 +4925,65 @@ class TestHeartbeatOk(RtcCase):
         rc, out, _ = self.cli("plan", now="2026-11-16T09:00:00+08:00")
         self.assertNotIn("心跳", out, "旧格式 at 应被当作成功判定")
 
+    def test_self_check_warns_called_but_not_finished(self):
+        """attemptAt 新鲜、lastOkAt 陈旧：判「反复被调用却没跑完」，与整体停摆分开报。"""
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-11-16T06:00:00+08:00")
+        (self.ws / "state" / "heartbeat.json").write_text(
+            json.dumps(
+                {
+                    "attemptAt": "2026-11-16T07:05:00+08:00",
+                    "lastOkAt": "2026-11-15T07:00:00+08:00",
+                    "at": "2026-11-15T07:00:00+08:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self.cli("due", now="2026-11-16T07:10:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("反复被调用", out)
+        self.assertNotIn("最近一次成功判定", out)
+
+    def test_self_check_warns_scheduler_not_called(self):
+        """attemptAt 与 lastOkAt 都陈旧：按「调度器很久没被调过」报，不套用崩溃循环文案。"""
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-11-16T06:00:00+08:00")
+        (self.ws / "state" / "heartbeat.json").write_text(
+            json.dumps(
+                {
+                    "attemptAt": "2026-11-15T07:00:00+08:00",
+                    "lastOkAt": "2026-11-15T07:00:00+08:00",
+                    "at": "2026-11-15T07:00:00+08:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, out, err = self.cli("due", now="2026-11-16T07:10:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("调度器最近一次成功判定", out)
+        self.assertNotIn("反复被调用", out)
+
+    def test_legacy_at_falls_back_to_attempt(self):
+        """旧格式只有 at：停摆恢复也能把它当「被调过」的 attempt 证据读到。"""
+        import rtc_core as core
+
+        old_ws = core.WORKSPACE
+        core.WORKSPACE = self.ws
+        try:
+            (self.ws / "state" / "heartbeat.json").write_text(
+                json.dumps({"at": "2026-11-16T06:55:00+08:00"}), encoding="utf-8"
+            )
+            self.assertEqual(
+                core.read_heartbeat_attempt().isoformat(),
+                "2026-11-16T06:55:00+08:00",
+            )
+            self.assertEqual(
+                core.read_heartbeat().isoformat(),
+                "2026-11-16T06:55:00+08:00",
+            )
+        finally:
+            core.WORKSPACE = old_ws
+
 
 class TestMorningReport(RtcCase):
     """单窗口模式（format=report）：due 直接出稿，模型文件优先，读不到就静态兜底。"""
