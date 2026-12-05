@@ -196,8 +196,15 @@ class TestHookScriptRealRun(RtcCase):
             [str(RTC), "--workspace", str(ws), "plan", "--now", "2026-11-16T06:00:00+08:00"],
             [str(RTC), "--workspace", str(ws), "due", "--now", "2026-11-16T06:05:00+08:00"],
         ):
-            prep = subprocess.run([sys.executable] + cmd, capture_output=True, text=True, env=env)
-            self.assertEqual(prep.returncode, 0, f"{cmd}\n{prep.stderr[-400:]}")
+            prep = subprocess.run(
+                [sys.executable] + cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+            self.assertEqual(prep.returncode, 0, f"{cmd}\n{(prep.stderr or '')[-400:]}")
 
         ps1 = ws / "hooks" / "rtc-boot-wake.ps1"
         proc = subprocess.run(
