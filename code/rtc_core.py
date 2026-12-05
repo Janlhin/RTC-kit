@@ -3204,7 +3204,9 @@ def cmd_postpone(args: argparse.Namespace) -> int:
     # --- 2. 今天这一次不再响
     # 账本必须属于今天才允许改当日条目：更早一天的旧账连 occurrence 带它那天的快照
     # 都原样保留，不能把昨天的记录改成 skipped（issue #87 第 2 条）。
-    outcome = "not_planned"
+    # 没有当日账本时明确记为 no_ledger：只改时刻表，不碰 occurrence / 快照 / 历史，
+    # stderr 必须说清楚「未更新任何当日 occurrence」（issue #87 第 2 条审计建议）。
+    outcome = "no_ledger" if state is None else "not_planned"
     history_error: Exception | None = None
     prior_hit: dict[str, Any] | None = None
     ledger_day = (
@@ -3334,6 +3336,7 @@ def cmd_postpone(args: argparse.Namespace) -> int:
         "skipped": "今天这一次已跳过",
         "already_fired": "今天这一轮已经结束，明天会再提醒一次",
         "not_planned": "今天没有这一次的计划，明天第一次响",
+        "no_ledger": ("没有当日账本，未更新任何当日 occurrence；仅调整时刻表，不隐式跑 plan、不造历史"),
         "stale_ledger": (
             f"今日账本还是 {stale_date} 的旧账，未改动当日条目；时刻表已调整，等 plan 生成今天的安排"
         ),

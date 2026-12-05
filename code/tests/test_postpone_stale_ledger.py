@@ -8,7 +8,10 @@ planDate / 非法 planDate / 未来 planDate 在时刻表写入前拒绝。
     python -m unittest discover -s code/tests -p "test_postpone_stale_ledger.py"
 """
 
+import contextlib
+import io
 import json
+from unittest.mock import patch
 
 from test_rtc import RtcCase, base_routine, rtc
 
@@ -105,6 +108,83 @@ class TestStaleLedgerUntouched(RtcCase):
         self.assertFalse(rtc.STATE.exists(), "缺账本时不得补造一条今日账本")
         self.assertFalse((rtc.SCHEDULE_DIR / "2026-11-19.json").exists())
         self.assertNotIn("partially applied", err)
+
+    def test_missing_ledger_stderr_states_no_occurrence_updated(self):
+        """审计建议：无当日账本时 stderr 必须明说未更新任何当日 occurrence。"""
+        rtc.STATE.unlink(missing_ok=True)
+        rc, out, err = self.cli(
+            "postpone",
+            "--window",
+            "audit",
+            "--to",
+            "2026-11-21",
+            now="2026-11-19T06:00:00+08:00",
+        )
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("未更新任何当日 occurrence", err)
+        self.assertIn("不隐式跑 plan", err)
+        self.assertNotIn("partially applied", err)
+        self.assertFalse(rtc.STATE.exists(), "不得补造今日账本")
+        self.assertFalse((rtc.SCHEDULE_DIR / "2026-11-19.json").exists(), "不得造今日快照")
+
+    def test_today_plan_appearing_after_stale_preflight_is_updated(self):
+        """旧账在 preflight 通过后被今日 plan 替换：reload 重新检查日期，按今日账本更新。"""
+        snap_18_before = (rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes()
+        original = rtc.atomic_write
+
+        def interleave(path, *a, **kw):
+            result = original(path, *a, **kw)
+            if path == rtc.ROUTINE:
+                # 时刻表已提交；此刻模拟并发 plan 生成今日账本（11-19）。
+                # 磁盘上的 STATE 仍是 setUp 生成的 11-18 旧账，postpone 还没改过它。
+                today_state = self._fresh_state_from_yesterday()
+                rtc.STATE.write_text(json.dumps(today_state, ensure_ascii=False), encoding="utf-8")
+            return result
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(rtc, "atomic_write", interleave),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = rtc.main(
+                [
+                    "--workspace",
+                    str(self.ws),
+                    "postpone",
+                    "--window",
+                    "audit",
+                    "--to",
+                    "2026-11-21",
+                    "--now",
+                    "2026-11-19T06:00:00+08:00",
+                ]
+            )
+        self.assertEqual((rc, out.getvalue()), (0, ""), err.getvalue())
+
+        # 11-18 快照逐字节不动：reload 后也不能回头改前一天。
+        self.assertEqual((rtc.SCHEDULE_DIR / "2026-11-18.json").read_bytes(), snap_18_before)
+        state = self.state()
+        self.assertEqual(state["planDate"], "2026-11-19")
+        audit = next(w for w in state["windows"] if w["id"] == "audit")
+        self.assertEqual((audit["state"], audit["missedReason"]), ("skipped", "postponed"))
+        snap_19 = json.loads((rtc.SCHEDULE_DIR / "2026-11-19.json").read_text(encoding="utf-8"))
+        self.assertNotIn("audit", [w["id"] for w in snap_19["windows"]])
+
+    def _fresh_state_from_yesterday(self) -> dict:
+        """把 setUp 生成的 11-18 账本改写成一份合法的 11-19 今日账本。"""
+        state = self.state()
+        state["planDate"] = "2026-11-19"
+        state["generatedAt"] = "2026-11-19T06:00:00+08:00"
+        for w in state["windows"]:
+            w["ocid"] = w["id"] + "@2026-11-19"
+            w["state"] = "pending"
+            w["fireCount"] = 0
+            for k in ("missedAt", "missedReason", "ackedAt", "ackText", "lastFiredAt", "cancelledAt"):
+                w[k] = None
+            for k in ("start", "end"):
+                w[k] = w[k].replace("2026-11-18", "2026-11-19")
+        return state
 
     def test_invalid_or_future_plandate_rejects_before_routine_write(self):
         """非空账本缺 / 非法 / 未来 planDate：时刻表写入前就拒绝（rc=3）。"""
