@@ -28,7 +28,7 @@ import sqlite3
 import sys
 import tempfile
 import time as _time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -409,11 +409,17 @@ def _apply_recovery(
 
 
 def atomic_write(
-    path: Path, data: dict[str, Any], expected_rev: int | None, expected_digest: str | None = None
+    path: Path,
+    data: dict[str, Any],
+    expected_rev: int | None,
+    expected_digest: str | None = None,
+    *,
+    on_published: Callable[[], None] | None = None,
 ) -> str:
     """写入前比对 rev 与内容摘要；不一致则抛 Conflict，绝不覆盖别人的写入。
 
     rev 适合程序自己写的账本；摘要适合人会手改的配置文件（时刻表）。
+    on_published 在 os.replace 成功后、释放锁之前调用；回调只能记录发布事实，不应抛异常。
     返回本次写入内容的摘要——它是「这个操作写出的版本」，供调用方在
     后续回滚里做 CAS；不能改成重新读磁盘，那会把别人的改动当成自己的基线。
     """
@@ -438,6 +444,8 @@ def atomic_write(
             if expected_digest is not None and file_digest(path) != expected_digest:
                 raise Conflict(f"{path.name} 在写入期间被改动过")
             os.replace(tmp, path)
+            if on_published is not None:
+                on_published()
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -3449,11 +3457,11 @@ def _commit_routine_then_state(
     *,
     label: str,
 ) -> int | None:
-    """两文件命令的提交顺序：先写时刻表，再写账本；账本冲突就把时刻表回滚。
+    """两文件命令的提交顺序：先写时刻表，再写账本；账本写入失败时尝试以摘要守卫回滚时刻表。
 
     时刻表和账本是两个文件，没有跨文件事务。先写账本再写时刻表的话，第二个
     写失败会留下「今天已确认、但以后照常提醒」的半截状态，而用户只看到一句
-    「状态冲突」。这里按 postpone 的口径做补偿：任一步失败都回到执行前。
+    「状态冲突」。这里按 postpone 的口径做补偿；回滚被并发编辑或 I/O 错误阻止时明确报告部分生效。
     成功返回 None，失败返回退出码。
     """
     try:
@@ -3461,19 +3469,39 @@ def _commit_routine_then_state(
     except Conflict as e:
         print(f"{label}: 时刻表冲突（{e}），本次修改未生效", file=sys.stderr)
         return 2
+    ledger_published = False
+
+    def mark_published() -> None:
+        nonlocal ledger_published
+        ledger_published = True
+
     try:
-        atomic_write(STATE, state, expected_rev=state_rev)
-    except Conflict as e:
-        try:
-            _write_routine(prior_routine, post_digest)
-        except (Conflict, Validation) as rollback_error:
+        atomic_write(STATE, state, expected_rev=state_rev, on_published=mark_published)
+    except (Conflict, Validation, OSError) as e:
+        if ledger_published:
             print(
-                f"{label}: 状态冲突（{e}）；时刻表回滚失败（{rollback_error}），请检查 routines.json",
+                f"{label}: 时刻表与账本已写入，但写入后清理失败（{e}）；未回滚。请核对两文件，勿直接重复执行",
                 file=sys.stderr,
             )
-            return 2
-        print(f"{label}: 状态冲突（{e}），本次修改未生效（时刻表已回滚）", file=sys.stderr)
-        return 2
+            return 3
+        failure_code = 2 if isinstance(e, Conflict) else 3
+        try:
+            _write_routine(prior_routine, post_digest)
+        except (Conflict, Validation, OSError) as rollback_error:
+            print(
+                f"{label}: 账本写入失败（{e}）；修改可能部分生效：时刻表回滚失败"
+                f"（{rollback_error}）。请核对 routines.json 与 alarms.json，确认后再重试",
+                file=sys.stderr,
+            )
+            return 3
+        if isinstance(e, OSError):
+            print(
+                f"{label}: 账本写入失败（{e}），时刻表已回滚；操作可能部分生效，请核对 alarms.json 后再重试",
+                file=sys.stderr,
+            )
+        else:
+            print(f"{label}: 账本写入失败（{e}），本次修改未生效（时刻表已回滚）", file=sys.stderr)
+        return failure_code
     return None
 
 
