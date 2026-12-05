@@ -81,4 +81,3 @@ class TestInvalidNow(RtcCase):
                 if expected.tzinfo is None:
                     expected = expected.replace(tzinfo=tz)
                 self.assertEqual(rtc.parse_iso(value, tz).isoformat(), expected.isoformat())
-
