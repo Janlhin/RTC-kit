@@ -16,6 +16,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ import install  # noqa: E402
 RTC = REPO / "code" / "rtc.py"
 WAKE = REPO / "code" / "rtc_wake.py"
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+PWSH = shutil.which("pwsh") or shutil.which("powershell")
 
 
 def _install(ws: Path, scripts: Path, skills: Path, *, boot_hook: bool) -> tuple[int, str]:
@@ -177,6 +179,9 @@ class TestBootHookArtifacts(RtcCase):
         self.assertFalse((ws / "hooks").exists(), "默认关：不开 --boot-hook 不该生成钩子目录")
 
 
+@unittest.skipUnless(
+    PWSH and sys.platform == "win32", "钩子脚本是 Windows 生成物，仅在本机 PowerShell 下真跑"
+)
 class TestHookScriptRealRun(RtcCase):
     def test_generated_hook_runs_against_temp_workspace(self):
         base = Path(tempfile.mkdtemp(prefix="rtc-i104-e2e-"))
