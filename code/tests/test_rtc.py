@@ -4405,7 +4405,9 @@ class TestGitArchive(RtcCase):
         return d
 
     def _config(self, bare: Path) -> Path:
-        vault = self.ws.parent / "vault"
+        # 每个用例独立的镜像目录：共用 %TEMP%/vault 会让上一次的残留污染下一次。
+        vault = self.ws.parent / f"vault-{self.ws.name}"
+        self.addCleanup(shutil.rmtree, vault, True)
         (self.ws / "rules" / "backup.json").write_text(
             json.dumps(
                 {
