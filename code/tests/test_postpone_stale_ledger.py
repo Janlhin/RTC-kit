@@ -142,9 +142,11 @@ class TestStaleLedgerUntouched(RtcCase):
             return result
 
         out, err = io.StringIO(), io.StringIO()
-        with patch.object(rtc, "atomic_write", interleave), contextlib.redirect_stdout(
-            out
-        ), contextlib.redirect_stderr(err):
+        with (
+            patch.object(rtc, "atomic_write", interleave),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
             rc = rtc.main(
                 [
                     "--workspace",

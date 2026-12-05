@@ -3333,10 +3333,7 @@ def cmd_postpone(args: argparse.Namespace) -> int:
         "skipped": "今天这一次已跳过",
         "already_fired": "今天这一轮已经结束，明天会再提醒一次",
         "not_planned": "今天没有这一次的计划，明天第一次响",
-        "no_ledger": (
-            "没有当日账本，未更新任何当日 occurrence；仅调整时刻表，"
-            "不隐式跑 plan、不造历史"
-        ),
+        "no_ledger": ("没有当日账本，未更新任何当日 occurrence；仅调整时刻表，不隐式跑 plan、不造历史"),
         "stale_ledger": (
             f"今日账本还是 {stale_date} 的旧账，未改动当日条目；时刻表已调整，等 plan 生成今天的安排"
         ),
