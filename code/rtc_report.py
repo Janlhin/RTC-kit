@@ -78,7 +78,10 @@ def build_material(workspace: Path, day: date) -> list[str]:
     lines.append("")
     lines.append(f"## 用户口述（state/notes/{yesterday}.md，可为空）")
     if notes_path.exists():
-        text = notes_path.read_text(encoding="utf-8").strip()
+        try:
+            text = notes_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            text = "  （备注文件读不出来，已跳过）"
         lines.append(text if text else "  （文件存在但为空）")
     else:
         lines.append("  （没有当天备注）")
@@ -103,9 +106,17 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     try:
-        day = date.fromisoformat(args.date) if args.date else datetime.now().date()
+        if args.date:
+            day = date.fromisoformat(args.date)
+        else:
+            # 早报按工作区时区算「今天」，不能跟着宿主机系统时区跑。
+            routine = core.load_routine(read_only=True)
+            day = datetime.now(core.resolve_tz(routine)).date()
     except ValueError:
         print(f"rtc_report: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
+        return 3
+    except core.Validation as e:
+        print(f"rtc_report: {e}", file=sys.stderr)
         return 3
 
     try:
