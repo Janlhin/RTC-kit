@@ -752,6 +752,219 @@ class TestChecklist(RtcCase):
         self.assertIn("还剩 1 项", out, "没勾完的项应当继续提醒")
 
 
+class TestChecklistRepeat(RtcCase):
+    """#147：清单窗口可以显式按窗口节奏重复，旧配置仍保持一天一次。"""
+
+    def _add_repeat(self, *extra):
+        r = base_routine()
+        r["alarmWindows"] = []
+        self.write_routine(r)
+        return self.cli(
+            "add-window",
+            "--id",
+            "sim-card",
+            "--label",
+            "SIM 卡套餐换了吗",
+            "--start",
+            "12:30",
+            "--end",
+            "22:30",
+            "--interval",
+            "60",
+            "--checklist",
+            "SIM 卡改全球通",
+            "--checklist",
+            "取消宽带",
+            "--checklist-repeat",
+            *extra,
+        )
+
+    def test_add_window_writes_checklist_and_arithmetic(self):
+        rc, out, err = self._add_repeat()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        w = next(
+            x
+            for x in json.loads((self.ws / "rules" / "routines.json").read_text("utf-8"))["alarmWindows"]
+            if x["id"] == "sim-card"
+        )
+        self.assertEqual(w["expectFires"], 11)
+        self.assertEqual(w["checklist"], ["SIM 卡改全球通", "取消宽带"])
+        self.assertTrue(w["checklistRepeat"])
+
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        win = self.window("sim-card")
+        self.assertEqual(win["expectFires"], 11, "清单不能把重复窗口压成一天一次")
+
+    def test_due_repeats_until_checked(self):
+        self.assertEqual(self._add_repeat()[0], 0)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        rc, first, _ = self.cli("due", now="2026-12-05T13:30:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("SIM 卡套餐换了吗", first)
+        self.assertIn("还剩 2 项", first)
+        rc, second, _ = self.cli("due", now="2026-12-05T14:30:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("第 2 次", second)
+        self.assertIn("还剩 2 项", second)
+
+    def test_all_checked_stops_repeat(self):
+        self.assertEqual(self._add_repeat()[0], 0)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        for item in ("SIM 卡改全球通", "取消宽带"):
+            rc, _, err = self.cli(
+                "check", "--window", "sim-card", "--item", item, now="2026-12-05T13:31:00+08:00"
+            )
+            self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("sim-card")["state"], "acked")
+        rc, out, _ = self.cli("due", now="2026-12-05T14:30:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "", "全部勾完就不该再响")
+
+    def test_repeat_requires_checklist(self):
+        r = base_routine()
+        r["alarmWindows"] = []
+        self.write_routine(r)
+        rc, _, err = self.cli(
+            "add-window",
+            "--id",
+            "bad",
+            "--label",
+            "坏",
+            "--start",
+            "12:30",
+            "--end",
+            "13:30",
+            "--interval",
+            "60",
+            "--checklist-repeat",
+        )
+        self.assertEqual(rc, 3)
+        self.assertIn("--checklist", err)
+
+    def test_default_checklist_still_once(self):
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "pack",
+                "label": "清点",
+                "start": "20:00",
+                "end": "20:15",
+                "intervalMin": 5,
+                "expectFires": 1,
+                "ackHints": ["好了"],
+                "checklist": ["电饭煲"],
+            }
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        self.assertEqual(self.window("pack")["expectFires"], 1)
+        self.cli("due", now="2026-12-05T20:00:00+08:00")
+        rc, out, _ = self.cli("due", now="2026-12-05T20:05:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+
+    def test_force_reset_ringing_only_with_explicit_flag(self):
+        self.assertEqual(self._add_repeat()[0], 0)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        self.cli("due", now="2026-12-05T13:30:00+08:00")
+        self.assertEqual(self.window("sim-card")["state"], "ringing")
+        self.assertEqual(self.window("sim-card")["fireCount"], 1)
+
+        r = json.loads((self.ws / "rules" / "routines.json").read_text("utf-8"))
+        w = next(x for x in r["alarmWindows"] if x["id"] == "sim-card")
+        w["end"] = "14:30"
+        w["expectFires"] = 3
+        self.write_routine(r)
+
+        rc, out, err = self.cli("plan", "--force", now="2026-12-05T13:35:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("sim-card")["fireCount"], 1, "默认 --force 不能重置正在响的窗口")
+
+        rc, out, err = self.cli("plan", "--force", "--reset-ringing", now="2026-12-05T13:35:00+08:00")
+        self.assertEqual(rc, 0, err)
+        win = self.window("sim-card")
+        self.assertEqual(win["state"], "pending")
+        self.assertEqual(win["fireCount"], 0)
+        self.assertEqual(win["expectFires"], 3)
+
+
+class TestDueMultiHit(RtcCase):
+    """#152：同一 tick 命中的多个窗口要一起发，不能互相排队。"""
+
+    def _two_windows(self, a_expect=3, b_expect=3):
+        r = base_routine()
+        a = {
+            "id": "a",
+            "label": "提醒 A",
+            "start": "17:00",
+            "end": "17:10",
+            "intervalMin": 5,
+            "expectFires": a_expect,
+            "ackHints": ["好了"],
+        }
+        if a_expect == 1:
+            # 用旧清单窗口拿到合法的 expectFires=1，同时保持 ringing 而不是
+            # oneOff 的 delivered，专门覆盖「已达上限的窗口不能挡住后面」。
+            a["checklist"] = ["A 项"]
+        r["alarmWindows"] = [
+            a,
+            {
+                "id": "b",
+                "label": "提醒 B",
+                "start": "17:00",
+                "end": "17:10",
+                "intervalMin": 5,
+                "expectFires": b_expect,
+                "ackHints": ["好了"],
+            },
+        ]
+        self.write_routine(r)
+
+    def test_same_tick_fires_both_and_writes_once(self):
+        self._two_windows()
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        rev_before = self.state()["rev"]
+        rc, out, _ = self.cli("due", now="2026-12-05T17:00:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("提醒 A", out)
+        self.assertIn("提醒 B", out)
+        self.assertEqual(self.window("a")["fireCount"], 1)
+        self.assertEqual(self.window("b")["fireCount"], 1)
+        self.assertEqual(self.state()["rev"], rev_before + 1, "同刻多条只该 rev +1")
+
+    def test_limit_window_does_not_block_later_window(self):
+        self._two_windows(a_expect=1, b_expect=3)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        self.cli("due", now="2026-12-05T17:00:00+08:00")
+        self.assertEqual(self.window("a")["fireCount"], 1)
+        self.assertEqual(self.window("b")["fireCount"], 1)
+        rc, out, _ = self.cli("due", now="2026-12-05T17:05:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("提醒 B", out)
+        self.assertIn("第 2 次", out)
+        self.assertEqual(self.window("b")["fireCount"], 2, "A 到上限不能挡住 B")
+
+    def test_single_hit_output_has_no_extra_blank_line(self):
+        r = base_routine()
+        r["alarmWindows"] = [
+            {
+                "id": "one",
+                "label": "单条",
+                "start": "17:00",
+                "end": "17:10",
+                "intervalMin": 5,
+                "expectFires": 2,
+                "ackHints": ["好了"],
+            }
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        rc, out, _ = self.cli("due", now="2026-12-05T17:00:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("\n\n", out.strip(), "单条命中不能因为批量路径多出空行")
+
+
 class TestPostpone(RtcCase):
     """推迟：今天不响，明天同一时间自动重新创建并提醒"""
 
@@ -3425,6 +3638,111 @@ class TestTasksSnapshot(RtcCase):
             self.assertTrue(any(n.startswith("state/backups/tasks.") for n in names), names)
         finally:
             shutil.rmtree(target, ignore_errors=True)
+
+
+class TestTasksPrep(RtcCase):
+    """#146：每日固定模板落成 Today 实例，幂等、只补当天。"""
+
+    def write_tasks(self, body: str):
+        (self.ws / "tasks.md").write_text(body, encoding="utf-8")
+
+    def read_tasks(self) -> str:
+        return (self.ws / "tasks.md").read_text(encoding="utf-8")
+
+    def test_materializes_today_instance_and_keeps_template(self):
+        self.write_tasks(
+            "# 任务\n\n## Today\n\n### principal\n\n- [ ] td-20261205-0900-existing 已有\n\n"
+            "## 每日固定\n\n- [ ] td-daily-meds 吃药\n- [ ] td-daily-review 复盘\n"
+        )
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("已生成 2 条", err)
+        text = self.read_tasks()
+        self.assertIn("### 每日固定", text)
+        self.assertIn("- [ ] td-20261205-daily-meds 吃药", text)
+        self.assertIn("- [ ] td-20261205-daily-review 复盘", text)
+        self.assertIn("- [ ] td-daily-meds 吃药", text, "模板被误删")
+        self.assertEqual(text.count("td-20261205-daily-meds"), 1)
+
+    def test_same_day_twice_is_idempotent(self):
+        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        for _ in range(2):
+            rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+            self.assertEqual(rc, 0, err)
+        self.assertEqual(self.read_tasks().count("td-20261205-daily-meds"), 1)
+        self.assertIn("已生成", err)
+
+    def test_archived_same_day_not_recreated(self):
+        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 0, err)
+        (self.ws / "tasks.md").write_text(
+            "## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n", encoding="utf-8"
+        )
+        (self.ws / "tasks-completed.md").write_text("- [x] td-20261205-daily-meds 吃药\n", encoding="utf-8")
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("td-20261205-daily-meds", self.read_tasks())
+
+    def test_next_day_gets_new_instance(self):
+        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-06")
+        self.assertEqual(rc, 0, err)
+        text = self.read_tasks()
+        self.assertIn("td-20261205-daily-meds", text)
+        self.assertIn("td-20261206-daily-meds", text)
+
+    def test_checked_template_is_not_materialized(self):
+        self.write_tasks("## Today\n\n## 每日固定\n\n- [x] td-daily-meds 吃药\n")
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("没有每日固定项", err)
+        self.assertNotIn("td-20261205-daily-meds", self.read_tasks())
+
+    def test_missing_today_is_reported(self):
+        self.write_tasks("## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 3)
+        self.assertIn("没有 ## Today", err)
+
+    def test_duplicate_template_id_rejected(self):
+        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n- [ ] td-daily-meds 再吃药\n")
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-12-05")
+        self.assertEqual(rc, 3)
+        self.assertIn("id 重复", err)
+
+    def test_invalid_date_exits_3_without_traceback(self):
+        self.write_tasks("## Today\n\n## 每日固定\n\n- [ ] td-daily-meds 吃药\n")
+        rc, out, err = self.cli("tasks-prep", "--date", "2026-13-45")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("日期看不懂", err)
+        self.assertNotIn("Traceback", out + err)
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_contract_accepts_daily_template_id(self):
+        import jsonschema
+
+        schema = json.loads((REPO / "contract" / "task.schema.json").read_text(encoding="utf-8"))
+        validator = jsonschema.Draft202012Validator(
+            schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+        )
+        doc = {
+            "version": 1,
+            "updatedAt": "2026-12-05T00:00:00+08:00",
+            "sections": [
+                {
+                    "id": "recurring",
+                    "title": "每天固定",
+                    "tasks": [
+                        {"id": "td-daily-meds", "title": "吃药", "state": "open"},
+                        {"id": "td-20261205-daily-meds", "title": "吃药", "state": "open"},
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(list(validator.iter_errors(doc)), [])
 
 
 class TestDeliveryReceipt(RtcCase):

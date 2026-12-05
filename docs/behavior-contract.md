@@ -90,6 +90,10 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 **stdout 就是投递通道。** 非空 = 用户会收到一条消息；空 = 静默。所以：
 交互命令的 stdout 必须为空，冲突时 `due` 的 stdout 也必须为空。
 
+- **同刻多条**：`due` 在一个 tick 内收集所有命中的窗口，一次提交（`rev` 只 +1），
+  多条文案用空行分隔一起输出；单条命中的输出与旧版逐字节一致。某条窗口已达
+  `expectFires` 上限只跳过它自己，不能挡住同一 tick 后面的窗口。
+
 **退出码 2 不等于“这次失败要通知用户”**：宿主 `--failure-deliver` 会把非零退出变
 成一条失败通知。正常竞态不是失败，因此 `due` / `plan` 冲突**退出 0**；
 只有 `ack` 在 3 次重读都写不进去时才退出 2。
@@ -341,6 +345,14 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 ### 5d.1 与 #112 的筛选语义对齐
 
 `list` 的筛选语义与 #112（`history` / `schedule` / `stats` 的 `--q` / `--kind`）对齐：关键词大小写不敏感子串、多条件 AND；两边实现待 #112 收敛后合并到同一匹配函数。P6 事件侧 `--kind` 取值为事件枚举 `once` / `recurring`；旧窗口行由 `type` 映射（`oneoff` / `appointment` → `once`，其余 → `recurring`）。
+
+## 5h. tasks.md 每日固定契约（#146）
+
+- **放置（B 方案）**：模板只写在 `## 每日固定`；日切由 `tasks-prep` 生成为 `## Today` 下的 `### 每日固定` 子区，**计入 Today 的 12 条建议上限**，超了只告警不截断。不选“只回 Today 顶部但不占上限”（A），也不选“另开顶层 `## 每日固定` 执行区”（C）。
+- **身份**：模板 `td-daily-<slug>` 跨日稳定；当天实例 `td-YYYYMMDD-daily-<slug>`。模板不带日期、不直接执行；`contract/task.schema.json` 的任务 ID 正则同时接受两种形态。
+- **同日重试幂等**：`tasks-prep` 在 `tasks.md` 与 `tasks-completed.md` 里查实例 ID；已存在（含当天已勾完归档）就不再生成。`[x]` / `[~]` 的模板视为人对模板本身的处置，不生成当天实例。
+- **漏日**：只生成“当天”实例，不补昨天或更早；`tasks-prep --date` 只用于显式补当天/测试，不批量回填。
+- **不是提醒**：每日固定项只进任务清单，不建 `routines.json` 窗口；需要固定时刻响铃的，仍走 `add-window`。
 
 ## 6. 三条硬规矩（跨类型）
 
