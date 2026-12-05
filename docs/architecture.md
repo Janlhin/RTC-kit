@@ -90,7 +90,7 @@
 │   state/schedule/*.json 每日快照（代码写，人读的派生副本）│
 │   state/metrics.db      统计索引（旁路，可缺失）          │
 │   state/events.json     L2 事件影子账本（P1 派生；P2 起 .ics 为准）│
-│   state/intents.json    取消意图旁路（意图 vs 账本核对）  │
+│   state/intents.json    意图旁路（取消/确认 vs 账本核对）│
 │   tasks.md / errors.md  人的东西                          │
 └─────────────────────────────────────────────────────────┘
 
@@ -172,7 +172,7 @@ cron（no-agent）
 | 某天到底怎么排的  | `state/schedule/YYYY-MM-DD.json` | `plan` 写一次，永久               | 权威存档（不可再算出来）   |
 | 统计查询      | `state/metrics.db`               | `metrics sync`              | **派生索引，可删可重建** |
 | L2 事件影子账本 | `state/events.json`              | `rtc_migrate.py`（离线投影 / P2 迁移后从 `.ics` 重建）、`rtc_event_cmd.py`（事件级 CRUD，P5） | **派生影子副本**；P1 旧 JSON 仍是真相，P2 起 `.ics` 为准、本文件转缓存视图 |
-| 未落地的取消意图 | `state/intents.json`             | `cancel` 登记 / `due` 核对 / 落地后清理 | **旁路对账记录，可缺失重建** |
+| 未落地的意图（cancel / ack） | `state/intents.json`             | `cancel` / `ack` 登记 / `due` 核对 / 落地后清理 | **旁路对账记录，可缺失重建** |
 | 变更追溯/回放   | `state/audit.jsonl`              | 各写操作成功后追加一条          | **只追加事件流，不是真相源** |
 | 给模型看的今日行程 | `AGENTS.md` 的受控区块                | `plan` / `due` / `ack` 自动刷新 | **派生视图，可随时删**  |
 | L2 事件台账    | `calendar/<YYYY>.ics`            | 迁移工具 / 后续事件写路径       | **唯一真相（RFC 5545，跨代可读）** |
@@ -308,7 +308,7 @@ state/audit.jsonl     只追加审计流：谁在哪个子命令把哪个逻辑�
 state/schedule/*.json 每日完整快照，永久                              ← 派生副本（人读、可 diff）
 alarms.json           当天计划 + 最近 14 天执行摘要                     ← 主链路当前状态
 metrics.db            统计索引，可缺失                                 ← 旁路
-intents.json          未落地取消意图（当天有效，可删可重建）           ← 旁路
+intents.json          未落地 cancel/ack 意图（当天有效，可删可重建） ← 旁路
 ```
 
 * `history` / `stats` / `events` 先读 `history.db`；库里没这一天时才退回快照。
