@@ -789,7 +789,7 @@ def write_events(
                         f"实际 {current or '无文件'}；请重读后重试"
                     )
 
-        for year, path in zip(years, paths):
+        for year, path in zip(years, paths, strict=True):
             merged = list(by_year.get(year, []))
             merged.extend(cross.get(year, []))
             payload = render_calendar(merged, year=year)
