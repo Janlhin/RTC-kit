@@ -50,6 +50,33 @@ rollover（次日 plan 时）       跨日：昨天终态归档进 history.db，
 2. `acked` → 任何「重新响」
 3. 同一 `(window_id, 日期)` 同时存在两个状态
 
+### 2.1 `missed` 的边界：只收口当日这一次，不掐断后续链（issue #129）
+
+`missed` / `window_expired` 是**当日该次 occurrence 的终态**，不是整条提醒链或整个安排的终态。
+「用户多次没回话」只会在账本里留下多条按日归档的 `missed` 记录，不会让后续日子静默消失。
+
+- **判定范围**：`due` 只在窗口 `end` 已过且仍 `pending` / `ringing` 时标 `missed`
+  （`code/rtc_core.py` 的过期分支，`missedReason=window_expired`）。到达 `expectFires`
+  上限后的静默同样只发生在当天这个窗口内——剩余 tick 不外发、不改账本，等窗口 `end`
+  过了再按上述规则标 `missed`。两者都不写 `rules/routines.json`，也不删除后续 occurrence。
+- **后续 occurrence**：跨日第一轮 `plan`（或 `due` 激活 D+1 预排）按时刻表 / 事件 RRULE
+  **重建新窗口**，`state=pending`、`fireCount=0`、`missedReason=None`。
+  `carry_forward` / `_carry_windows_from_previous` 只把清单勾选与 `seq` 带到新一天，
+  **不继承 `missed` 状态**。所以连续 N 天不回话，第 N+1 天照常生成并响。
+- **用户回话怎么接回**：
+  - 当天回话：`ack`（可省略 `--window`，自动挑在响 / 刚过期窗口，含 `missed` 同日宽限）
+    把这次 `missed` 收口为 `acked`；想挪到晚一点用 `ack --snooze N`，只挪今天这一次。
+  - 清单未勾完：`check --undo` 是终态回 `pending` 的唯一受控例外（见上表）。
+  - 跨日回话：昨天已归档的 `missed` 不再 ack（退出 `4`）；直接确认当天新生成的在响窗口
+    即可，不需要重建整个安排。
+- **向用户解释**：到上限静默 =「今天这条不再重复响」，不是「以后都不响」；过期未确认 =
+  「这次错过了」。标准说法：「这次错过了，明天的提醒照常。」不要说「系统坏了 /
+  已取消 / 已停用」，也不要因此停掉 `rtc-due`（停了才是真的全不响）。
+- **可审计**：每次 `due` 标 `missed` 都落一条 `action=due-missed` 到 `state/audit.jsonl`
+  （带窗口前后快照与时间戳），次日 `plan` 落 `action=plan`；日切 `rollover` 把当天的
+  `missed` / `host_outage` 连同原因归档进 `history` 与快照 `results`。按日回放可核对
+  「哪天错过、哪天照常响」。
+
 ## 3. 输出与退出码契约
 
 | 命令 | stdout | 退出码 | 诊断 |
