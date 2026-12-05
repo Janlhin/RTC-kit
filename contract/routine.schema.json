@@ -149,6 +149,10 @@
           "type": "boolean",
           "description": "仅对带 checklist 的窗口生效。true = 按 start/end/interval 重复响，直到全部勾完（expectFires 按算术计算）；省略/false = 旧语义，一天只响一次。"
         },
+        "repeatGroup": {
+          "type": "boolean",
+          "description": "组提醒（联播）：true = 响铃次数由 expectFires 显式给定（--repeat N），间隔用 intervalMin（--interval M），不按 start/end 跨度反推次数；一次 ack 整组停。省略/false = 普通周期窗口，expectFires 按跨度/间隔算术计算。"
+        },
         "skipDates": {
           "type": "array",
           "items": { "type": "string", "format": "date" },
