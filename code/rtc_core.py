@@ -743,13 +743,19 @@ def read_heartbeat() -> datetime | None:
 
 
 def read_heartbeat_attempt() -> datetime | None:
-    """最后一次「进入 due」的时间（attemptAt）；区分「没调过」与「调了没判完」。"""
+    """最后一次「进入 due」的时间（attemptAt）；区分「没调过」与「调了没判完」。
+
+    旧格式只有 ``at``：它记的是上次 due 运行时刻，停摆恢复把它当「被调过」
+    的证据回退读取；新格式一律以 ``attemptAt`` 为准。
+    """
     p = hb_path()
     if not p.exists():
         return None
     try:
         data = load_json(p)
-        iso = data.get("attemptAt") if isinstance(data, dict) else None
+        iso = None
+        if isinstance(data, dict):
+            iso = data.get("attemptAt") or data.get("at")
         return datetime.fromisoformat(iso) if iso else None
     except (Validation, ValueError, KeyError, TypeError, OSError, AttributeError):
         return None
@@ -785,7 +791,21 @@ def self_check(
     else:
         gap_min = (now - hb).total_seconds() / 60
         if gap_min > HEARTBEAT_STALE_MIN:
-            probs.append(f"⚠️ 调度器最近一次成功判定在 {gap_min / 60:.1f} 小时前，这段时间里的窗口可能没响")
+            attempt_fresh = (
+                hb_attempt is not None and 0 <= (now - hb_attempt).total_seconds() / 60 <= HEARTBEAT_STALE_MIN
+            )
+            if attempt_fresh:
+                # lastOkAt 陈旧但 attemptAt 新鲜：due 一直在被唤起，却每次都没跑完
+                # 判定（状态读取阶段就失败退出）。和「网关整体没被调过」是两种故障，
+                # 文案分开，排查方向不同：前者查 state/ 损坏与崩溃，后者查宿主调度。
+                probs.append(
+                    "⚠️ 调度器反复被调用却一直没跑完判定：每次可能都在读状态阶段失败退出，"
+                    "排查 state/ 损坏与错误日志——进过 due 不等于判定成功"
+                )
+            else:
+                probs.append(
+                    f"⚠️ 调度器最近一次成功判定在 {gap_min / 60:.1f} 小时前，这段时间里的窗口可能没响"
+                )
 
     yesterday = (now.date() - timedelta(days=1)).isoformat()
     for h in state.get("history", []):
