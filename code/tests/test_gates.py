@@ -82,7 +82,7 @@ class TestConflictMarkerGate(unittest.TestCase):
             (root / ".gitattributes").write_text("*.txt -text\n", encoding="utf-8")
             (root / "sample.txt").write_bytes(payload)
             for args in (
-                ["git", "init", str(root)],
+                ["git", "-c", "core.symlinks=false", "init", str(root)],
                 ["git", "-C", str(root), "add", ".gitattributes", "sample.txt"],
             ):
                 self.assertEqual(subprocess.run(args, capture_output=True).returncode, 0)
@@ -128,7 +128,10 @@ class TestConflictMarkerGate(unittest.TestCase):
             (root / "scripts").mkdir()
             shutil.copy2(MARKERS, root / "scripts" / "check-conflict-markers.ps1")
             (root / "README.md").write_text("<<<<<<< synthetic-marker\n", encoding="utf-8")
-            for args in (["git", "init", str(root)], ["git", "-C", str(root), "add", "README.md"]):
+            for args in (
+                ["git", "-c", "core.symlinks=false", "init", str(root)],
+                ["git", "-C", str(root), "add", "README.md"],
+            ):
                 self.assertEqual(subprocess.run(args, capture_output=True).returncode, 0)
             env = dict(
                 os.environ,

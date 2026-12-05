@@ -5964,7 +5964,13 @@ rtc.register_cancel_intent(
         self.assertIn("意图", err.getvalue())
 
     def test_status_lists_unlanded_intent(self):
-        self.cli("plan")
+        rc, _, err = self.cli("plan")
+        self.assertEqual(rc, 0, err)
+        # The scenario needs an unfinished window, even after its real end time.
+        state = self.state()
+        self.assertEqual([w["id"] for w in state["windows"]], ["tea"])
+        state["windows"][0]["state"] = "pending"
+        (self.ws / "state" / "alarms.json").write_text(json.dumps(state), encoding="utf-8")
         # 当天以时刻表时区的账本日期为准（runner 时区可能与时刻表不同，
         # 不能用宿主机 date.today()，否则跨时区夜里会错位）。
         today = self.state()["planDate"]
