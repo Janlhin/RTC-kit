@@ -100,15 +100,24 @@ def _fmt_offset(off: timedelta) -> str:
 
 
 def _obs_block(
-    kind: str, dt: datetime, from_off: timedelta, to_off: timedelta, rrule: str | None = None
+    kind: str,
+    onset: datetime,
+    from_off: timedelta,
+    to_off: timedelta,
+    tzname: str,
+    rrule: str | None = None,
 ) -> list[str]:
-    """一条 STANDARD/DAYLIGHT 观测记录；规律稳定时带 RRULE，客户端才能年复一年地算。"""
+    """一条 STANDARD/DAYLIGHT 观测记录；规律稳定时带 RRULE，客户端才能年复一年地算。
+
+    `onset` 是切换前的本地墙钟（RFC 5545 要求用 TZOFFSETFROM 表示这个时刻），
+    不是时钟跳完之后的时刻。
+    """
     lines = [
         f"BEGIN:{kind}",
-        f"DTSTART:{dt.strftime('%Y%m%dT%H%M%S')}",
+        f"DTSTART:{onset.strftime('%Y%m%dT%H%M%S')}",
         f"TZOFFSETFROM:{_fmt_offset(from_off)}",
         f"TZOFFSETTO:{_fmt_offset(to_off)}",
-        f"TZNAME:{dt.tzname() or ''}",
+        f"TZNAME:{tzname}",
     ]
     if rrule:
         lines.append(f"RRULE:{rrule}")
@@ -116,21 +125,40 @@ def _obs_block(
     return lines
 
 
-def _transitions(zi: ZoneInfo, year: int) -> list[tuple[datetime, timedelta, timedelta]]:
-    """扫出某年的偏移切换点：(切换后的本地墙钟, 切换前偏移, 切换后偏移)。"""
-    start = datetime(year, 1, 1, 0, 0, tzinfo=zi)
-    prev_off = start.utcoffset() or timedelta(0)
-    out: list[tuple[datetime, timedelta, timedelta]] = []
-    hour = 0
-    while True:
-        hour += 1
-        dt = start + timedelta(hours=hour)
-        if dt.year != year:
-            break
-        off = dt.utcoffset() or timedelta(0)
+def _offset_at(zi: ZoneInfo, instant: datetime) -> timedelta:
+    return instant.astimezone(zi).utcoffset() or timedelta(0)
+
+
+def _transitions(zi: ZoneInfo, year: int) -> list[tuple[datetime, timedelta, timedelta, str]]:
+    """扫出某年的偏移切换点：(切换前本地墙钟, 切换前偏移, 切换后偏移, 新 TZNAME)。
+
+    在 UTC 轴上逐小时找边界，再二分到分钟，避免用切换后的墙钟当 DTSTART
+    （春季跳钟时会晚一小时）。返回的 onset 是 naive 本地时间，专供 VTIMEZONE。
+    """
+    start = datetime(year, 1, 1, tzinfo=UTC)
+    end = datetime(year + 1, 1, 1, tzinfo=UTC)
+    prev_t = start
+    prev_off = _offset_at(zi, start)
+    out: list[tuple[datetime, timedelta, timedelta, str]] = []
+    t = start + timedelta(hours=1)
+    while t < end:
+        off = _offset_at(zi, t)
         if off != prev_off:
-            out.append((dt, prev_off, off))
+            lo, hi = prev_t, t
+            while hi - lo > timedelta(minutes=1):
+                mid = lo + (hi - lo) / 2
+                if mid <= lo:
+                    break
+                if _offset_at(zi, mid) == prev_off:
+                    lo = mid
+                else:
+                    hi = mid
+            trans = hi.replace(second=0, microsecond=0)
+            onset = (trans + prev_off).replace(tzinfo=None)
+            out.append((onset, prev_off, off, trans.astimezone(zi).tzname() or ""))
             prev_off = off
+        prev_t = t
+        t += timedelta(hours=1)
     return out
 
 
@@ -157,37 +185,38 @@ def _vtimezone_lines(tzname: str, year: int) -> list[str]:
     """为某个 IANA 时区生成 VTIMEZONE 块。
 
     用当年真实切换点，而不是 1 月/7 月两个死采样：南半球的标准/夏令标签
-    不会反，采样点之外的日期也不会被客户端猜错。规律稳定的切换（如美国
-    「11 月第 1 个周日」）带 RRULE；不稳定的时区退化成单年显式观测。
+    不会反，摩洛哥这类「1 月和 7 月同偏移、但中间仍有切换」的时区也不会被
+    误判成固定区。规律稳定的切换（如美国「11 月第 1 个周日」）带 RRULE；
+    不稳定的时区退化成单年显式观测。
     """
     zi = ZoneInfo(tzname)
     jan = datetime(year, 1, 15, 12, tzinfo=zi).utcoffset() or timedelta(0)
     jul = datetime(year, 7, 15, 12, tzinfo=zi).utcoffset() or timedelta(0)
-    if jan == jul:
+    std_off = min(jan, jul)
+    transitions = _transitions(zi, year)
+    if not transitions:
         dt = datetime(year, 1, 1, 0, 0, tzinfo=zi)
         return [
             "BEGIN:VTIMEZONE",
             f"TZID:{tzname}",
-            *_obs_block("STANDARD", dt, jan, jan),
+            *_obs_block("STANDARD", dt.replace(tzinfo=None), jan, jan, dt.tzname() or ""),
             "END:VTIMEZONE",
         ]
 
-    std_off = min(jan, jul)
-    transitions = _transitions(zi, year)
     next_transitions = _transitions(zi, year + 1)
     blocks: list[list[str]] = []
-    for dt, from_off, to_off in transitions:
+    for onset, from_off, to_off, tz_name in transitions:
         kind = "STANDARD" if to_off == std_off else "DAYLIGHT"
-        ordinal = _transition_ordinal(dt)
-        rule = f"FREQ=YEARLY;BYMONTH={dt.month};BYDAY={ordinal}{_WEEKDAY_CODES[dt.weekday()]}"
+        ordinal = _transition_ordinal(onset)
+        rule = f"FREQ=YEARLY;BYMONTH={onset.month};BYDAY={ordinal}{_WEEKDAY_CODES[onset.weekday()]}"
         # 只有下一年确实落在同一条规律上才写 RRULE，避免给摩洛哥这类
         # 「每年日期都变」的时区编一条错误规则。
-        if not any(_rule_matches(nd, dt.month, dt.weekday(), ordinal) for nd, _, _ in next_transitions):
+        if not any(
+            _rule_matches(next_onset, onset.month, onset.weekday(), ordinal)
+            for next_onset, _, _, _ in next_transitions
+        ):
             rule = ""
-        blocks.append(_obs_block(kind, dt, from_off, to_off, rule or None))
-    if not blocks:
-        dt = datetime(year, 1, 1, 0, 0, tzinfo=zi)
-        blocks.append(_obs_block("STANDARD", dt, jan, jan))
+        blocks.append(_obs_block(kind, onset, from_off, to_off, tz_name, rule or None))
     return ["BEGIN:VTIMEZONE", f"TZID:{tzname}", *[x for b in blocks for x in b], "END:VTIMEZONE"]
 
 
