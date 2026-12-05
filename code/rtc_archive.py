@@ -11,9 +11,12 @@ import contextlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import zipfile
+from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -40,9 +43,16 @@ BACKUP_FILES = (
     "state/routine-seal.json",
     "state/metrics.sql",
     "state/metrics.db",
+    "state/audit.jsonl",
+    "state/events.json",
     "AGENTS.md",
     "tasks.md",
 )
+
+# history.db 跑在 WAL 模式，不能直接 `zip.write(主文件)`：已提交但还没 checkpoint
+# 的事务留在 `history.db-wal` 里，只收主文件会悄悄丢掉最近一段。用 SQLite backup
+# API 先做一致性快照，见 `_snapshot_sqlite()`。
+SQLITE_ARCHIVE = ("state/history.db",)
 
 # state/backups 只认程序自己写的三类；模型/人随手 cp 的 routines.<时间>.json 不进归档
 BACKUP_ROUTINE_PATTERNS = (
@@ -125,13 +135,32 @@ def cmd_touch_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
-def archive_members() -> list[tuple[Path, str]]:
-    """归档要带哪些文件。
+def _snapshot_sqlite(src: Path, dst: Path) -> None:
+    """用 SQLite backup API 做一致性快照。
 
-    `state/backups` 只认程序自己写的那三类（底稿 / 手改证据 / 坏件），
-    模型或人随手 `cp` 出来的 `routines.<时间>.json` 不进归档——否则翻历史时
-    会看到两份 routines，一份 10 个窗口一份 7 个，没人分得清哪份是真的。
+    `history.db` 是 WAL 模式：直接复制主文件会漏掉还在 `-wal` 里的已提交事务。
+    `backup()` 在读事务里把「主库 + 当前 WAL 视图」写进新库，恢复时不需要
+    再带着 `-wal` / `-shm` 两个尾巴。
+
+    库坏了或被独占时退化为原样复制：history.db 是派生索引，能由
+    `state/schedule/*.json` 回填；备份里留一份坏证据，也比整个备份失败好。
     """
+    try:
+        source = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            target = sqlite3.connect(dst)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
+        finally:
+            source.close()
+    except sqlite3.Error:
+        shutil.copyfile(src, dst)
+
+
+def _regular_members() -> list[tuple[Path, str]]:
+    """白名单里能直接复制的文件 + 目录型档案。"""
     members: list[tuple[Path, str]] = []
     for rel in BACKUP_FILES:
         p = core.WORKSPACE / rel
@@ -141,6 +170,11 @@ def archive_members() -> list[tuple[Path, str]]:
     if schedule.is_dir():
         for f in sorted(schedule.glob("*.json")):
             members.append((f, f"state/schedule/{f.name}"))
+    # L2 事件台账：calendar/<YYYY>.ics 是真相，不能只备份派生索引。
+    calendar = core.WORKSPACE / "calendar"
+    if calendar.is_dir():
+        for f in sorted(calendar.rglob("*.ics")):
+            members.append((f, f.relative_to(core.WORKSPACE).as_posix()))
     backups = core.WORKSPACE / "state" / "backups"
     if backups.is_dir():
         seen: set[Path] = set()
@@ -153,55 +187,75 @@ def archive_members() -> list[tuple[Path, str]]:
     return members
 
 
+@contextlib.contextmanager
+def archive_members() -> Iterator[list[tuple[Path, str]]]:
+    """归档要带哪些文件；`with` 块结束前，SQLite 快照一直有效。
+
+    `state/backups` 只认程序自己写的那三类（底稿 / 手改证据 / 坏件），
+    模型或人随手 `cp` 出来的 `routines.<时间>.json` 不进归档——否则翻历史时
+    会看到两份 routines，一份 10 个窗口一份 7 个，没人分得清哪份是真的。
+    """
+    members = _regular_members()
+    with tempfile.TemporaryDirectory(prefix="rtc-archive-") as tmp:
+        for rel in SQLITE_ARCHIVE:
+            src = core.WORKSPACE / rel
+            if not src.is_file():
+                continue
+            snap = Path(tmp) / Path(rel).name
+            _snapshot_sqlite(src, snap)
+            members.append((snap, rel))
+        yield members
+
+
 def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], list[Path], list[str]]:
     """把工作区档案压成一份 zip 写到每个目标盘。
 
     返回（本次新写的, 今天已经在那儿、沿用的, 错误列表）。
     两类分开报：沿用的那一份可能是别人写进来的，说成"刚写好"就是在骗用户。
     """
-    members = archive_members()
-    if not members:
-        return [], [], ["工作区里没有可备份的档案（还没生成过数据？）"]
+    with archive_members() as members:
+        if not members:
+            return [], [], ["工作区里没有可备份的档案（还没生成过数据？）"]
 
-    written: list[Path] = []
-    existing: list[Path] = []
-    errors: list[str] = []
-    for t in targets:
-        dst = t / f"RTC-{day.replace('-', '')}.zip"
-        if dst.exists():
-            existing.append(dst)
-            continue
-        tmp = dst.with_name(dst.name + ".tmp")
-        try:
-            t.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-                for src, arc in members:
-                    z.write(src, arc)
-            with zipfile.ZipFile(tmp) as z:  # 回读，让 zip 自己验 CRC
-                if z.testzip() is not None:
-                    raise OSError(f"回读校验失败：{dst}")
-                if len(z.namelist()) != len(members):
-                    raise OSError(f"条目数不符：{len(z.namelist())}/{len(members)}")
-            os.replace(tmp, dst)
-            written.append(dst)
-        except (OSError, ValueError) as e:
-            errors.append(f"{t} 写入失败：{e}")
+        written: list[Path] = []
+        existing: list[Path] = []
+        errors: list[str] = []
+        for t in targets:
+            dst = t / f"RTC-{day.replace('-', '')}.zip"
+            if dst.exists():
+                existing.append(dst)
+                continue
+            tmp = dst.with_name(dst.name + ".tmp")
             try:
-                if tmp.exists():
-                    tmp.unlink()
+                t.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+                    for src, arc in members:
+                        z.write(src, arc)
+                with zipfile.ZipFile(tmp) as z:  # 回读，让 zip 自己验 CRC
+                    if z.testzip() is not None:
+                        raise OSError(f"回读校验失败：{dst}")
+                    if len(z.namelist()) != len(members):
+                        raise OSError(f"条目数不符：{len(z.namelist())}/{len(members)}")
+                os.replace(tmp, dst)
+                written.append(dst)
+            except (OSError, ValueError) as e:
+                errors.append(f"{t} 写入失败：{e}")
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                continue
+
+        # 每个目标盘只留最近 keep 份
+        for t in targets:
+            try:
+                files = sorted(t.glob(BACKUP_GLOB))
+                for old in files[:-keep] if keep > 0 else []:
+                    old.unlink()
             except OSError:
                 pass
-            continue
-
-    # 每个目标盘只留最近 keep 份
-    for t in targets:
-        try:
-            files = sorted(t.glob(BACKUP_GLOB))
-            for old in files[:-keep] if keep > 0 else []:
-                old.unlink()
-        except OSError:
-            pass
-    return written, existing, errors
+        return written, existing, errors
 
 
 def record_mark(day: str, at: datetime, written: int, git: bool | None, errors: list[str]) -> None:
@@ -384,17 +438,17 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
 
     today = now.date().isoformat()
     day_dir = repo / "archive" / today
-    members = archive_members()
-    if not members:
-        return False, []
+    with archive_members() as members:
+        if not members:
+            return False, []
 
-    try:
-        for src, rel in members:
-            dst = day_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
-    except OSError as e:
-        return True, [f"复制档案进 git 目录失败：{e}"]
+        try:
+            for src, rel in members:
+                dst = day_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+        except OSError as e:
+            return True, [f"复制档案进 git 目录失败：{e}"]
 
     rc, out = _git(["add", "-A"], repo)
     if rc != 0:

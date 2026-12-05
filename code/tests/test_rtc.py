@@ -4742,6 +4742,10 @@ class TestGitArchive(RtcCase):
         bare = self._bare()
         self._config(bare)
         self.write_routine(base_routine())
+        (self.ws / "calendar").mkdir()
+        (self.ws / "calendar" / "2026.ics").write_bytes(
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n"
+        )
         self.cli("plan", now="2026-11-16T08:00:00+08:00")
 
         rc, out, err = self.cli("gitarchive")
@@ -4762,6 +4766,8 @@ class TestGitArchive(RtcCase):
         )
         self.assertIn("rules/routines.json", tree.stdout)
         self.assertIn("state/alarms.json", tree.stdout)
+        self.assertIn("calendar/2026.ics", tree.stdout)
+        self.assertIn("state/history.db", tree.stdout)
 
         # 再跑一次：没有变化就不该再产生提交，也不该报错
         rc2, out2, _ = self.cli("gitarchive")

@@ -178,6 +178,10 @@ cron（no-agent）
 | L2 事件台账    | `calendar/<YYYY>.ics`            | 迁移工具 / 后续事件写路径       | **唯一真相（RFC 5545，跨代可读）** |
 | 事件 SQL 索引  | `state/calendar-index.db`         | `rtc_calindex.rebuild` 从 `.ics` 灌入 | **派生索引，可删可重建** |
 
+> 上表是**数据层设计**，不等于安装默认值。安装器默认只生成 `rules/backup.json` 的
+> `targets`（本机其它盘的 zip）；`calendar/` 的 ICS 迁移、`git` / `remotes` 都是显式
+> 可选层。备份边界见 [troubleshooting.md](troubleshooting.md) §7。
+
 四条硬规则：
 
 
