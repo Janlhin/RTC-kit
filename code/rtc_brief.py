@@ -481,7 +481,7 @@ def now_context(args: argparse.Namespace) -> int:
     """
     warnings: list[str] = []
     try:
-        routine: dict[str, Any] = core.load_routine()
+        routine: dict[str, Any] = core.load_routine(read_only=True)
     except core.Validation as e:
         routine = {}
         warnings.append(f"作息读不出来（{e}），时区按默认 {core.DEFAULT_OFFSET}")
