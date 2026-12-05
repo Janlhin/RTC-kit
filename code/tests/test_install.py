@@ -57,6 +57,27 @@ class TestSubstituteSkill(unittest.TestCase):
 
 
 class TestInstallRun(unittest.TestCase):
+    def test_rejects_bad_tz_offset(self):
+        """--tz-offset 必须形如 ±HH:MM 且在 ±14:00 内，坏值在写任何文件前拒绝。"""
+        base = Path(tempfile.mkdtemp(prefix="rtc-badtz-"))
+        for bad in ("8:00", "+8:00", "+15:00", "+08:60", "0800"):
+            with self.subTest(bad=bad):
+                args = Namespace(
+                    workspace=str(base / "ws"),
+                    harness_scripts_dir=str(base / "scripts"),
+                    harness_skills_dir=str(base / "skills"),
+                    code_src=None,
+                    tz_offset=bad,
+                    dry_run=False,
+                    setup_cron=False,
+                )
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    rc = install.run(args)
+                self.assertEqual(rc, 3, bad)
+                self.assertIn("tz-offset", err.getvalue())
+        self.assertFalse((base / "ws").exists(), "坏参数不该留下半装的工作区")
+
     def test_installs_every_skill(self):
         base = Path(tempfile.mkdtemp(prefix="rtc-run-"))
         args = Namespace(
