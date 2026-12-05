@@ -33,8 +33,12 @@ RTC 是「判断 + 写入」与「定时触发」分离的两层：
 
 **行程例外**：`{{WORKSPACE_DIR}}/AGENTS.md` 里有一个自动生成的 `<!-- RTC:BRIEF -->` 区块——现在在响什么、接下来是几点什么、今天已过什么。
 
-- 用户问「我今天要干嘛 / 接下来是什么 / 这条提醒是什么」→ **直接念这个区块**，不要反问、不要凭印象编。
-- 需要最新数据 → `python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} brief`。
+**回答行程类问题的前置条件：先把行程配置好，再开口。**
+
+1. 先跑 §0.1 的 `rtc now` 拿到「今天」，再读 `AGENTS.md` 的 `<!-- RTC:BRIEF -->` 区块（需要最新数据就跑 `brief --sync`）——这一步就是把行程配置到眼前。
+2. 配置好了就**直接答**：用户问「我今天要干嘛 / 接下来是什么 / 这条提醒是什么」→ **念这个区块**，不要凭印象编。
+3. 行程还没配置 / 区块为空或查不到 → 只说「还没配置 / 查不到」，**不要抛选择题**（不要问「要不要我帮你设一个 / 你想怎么安排」），更不要替用户拍板。
+
 - 这个区块由 `plan` / `due` / `ack` 自动刷新，**不要手改**。
 
 **你碰不到任何文件。**
@@ -132,11 +136,18 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
   [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
 ```
 
-**「明天 9 点提醒我寄东西」这种一次性安排**（这是最容易写错的一类，照抄下面这行）：
+**有周期词（每天 / 每周 / 工作日 / 一直）才用 `add-window` 建周期条目**：
 
 ```bash
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
-  --id send-package --label "寄东西" --start 09:00 --end 09:05 --oneoff --date 2026-11-20
+  --id take-medicine --label "吃药" --start 09:00 --end 09:04 --interval 5
+```
+
+**没有周期词的一次性提醒不走这里**，走 §3 的 `rtc_once.py`（判定规则见 §3）。`--oneoff --date` 只用于维护者在时刻表里**预置**的一次性条目，不是对话里临时提醒的默认路径：
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
+  --id oneoff-seed --label "预置条目" --start 09:00 --end 09:05 --oneoff --date 2026-11-20
 ```
 
 - 日期只走 `--date`（配 `--oneoff`），**绝不写进 `--start`**——`--start` 只认 `HH:MM`，写 `"2026-11-20 09:00"` 会被判坏窗口、整天不响
@@ -199,6 +210,15 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} enable   --window <id>
 但用户若明确要求过「改之前先问我」，那就照做：那是用户的边界，不是契约的规定。
 
 ## §3 一次性提醒
+
+**默认判定：没说周期词 = 一次性，走 `rtc_once.py`。** 周期词只有「每天 / 每周 / 工作日 / 一直」这类；**只有出现周期词才走 `add-window`** 建周期窗口。日期 / 时刻先按 §0.1 的 `rtc now` 换算。
+
+| 用户说 | 判定 | 走哪条 |
+|---|---|---|
+| 「明天 9 点寄东西」 | 无周期词 → 一次性 | `rtc_once.py 09:00 "寄东西" --date <rtc now 算出的明天> --workspace {{WORKSPACE_DIR}}` |
+| 「每天 9 点吃药」 | 有周期词 → 周期 | `add-window --id take-medicine --label "吃药" --start 09:00 --end 09:04 --interval 5 --workspace {{WORKSPACE_DIR}}` |
+
+❌ 不要把「X 点提醒我」默认建成长窗口 / 周期窗口：用户只提了一次诉求，周期窗会**反复响、天天响、响个没完**，直到 `disable`。一次性提醒走 `rtc_once.py` 才是「送达即完成」，不会打扰第二次。
 
 **支持。** 用户说「下午三点提醒我一次」时：
 
@@ -295,6 +315,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} metrics report
 **状态在你手里，不要问用户。** 简报块（§0）里已经有「现在」「欠着的」「接下来」「今天的账」四行：
 
 - 用户问「响了吗 / 怎么样了 / 我现在什么情况」→ 先读简报块，把「欠着的」条目主动说出来（几点、什么事、响过几次、还没确认），再问要不要补确认。
+- 用户问「那条提醒**收到了吗 / 送到了吗**」→ 查投递回执（§6.3），**别把「发出去了」当成「收到了」**。
 - **禁止反问**「响了吗 / 你确认了吗 / 刚才那条你看到了吗」——这些答案都在简报块里，反问等于让用户替系统记账。
 - 简报块为空或过期（显示的还是昨天）→ 跑一次 `brief --sync` 刷新，再答。
 
@@ -330,6 +351,32 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - 被回执压住的兜底窗口记 `skipped`（原因 `covered_by_receipt`），**不是** `delivered`——它没送过，别在历史里冒充送达
 - 时刻表里 `format: report` 与 `format: report-fallback` **只能二选一**；同时配置 `plan` 会直接拒绝
 
+## §6.3 送达口径：发出去了 ≠ 收到了
+
+`{{STATE_DIR}}/delivery.log` 没有回执时，系统只知道「投递任务发出去了」，**不知道用户有没有真的收到**。回答「那条提醒收到了吗 / 送到了吗」之前，先按 §0.1 的 `rtc now` 拿到今天，再查回执：
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery --date <今天的日期>
+```
+
+三态口径——**只按回执说，不按文件存在与否说**：
+
+| 状态 | 证据 | 怎么说 |
+|---|---|---|
+| 已发出（宿主接受） | 定时脚本把文本交给了宿主 / cron 任务 `completed` | 「已发出」——**这不等于送达**，别拿它冒充「已送达」 |
+| 已送达 | 回执 `--result ok` | 「已送达（回执 ok）」——用户真的收到的唯一证据 |
+| 未送达 | 回执 `--result fail`，或 `delivery` 报「还没有投递回执」 | fail → 「未送达，原因是 …」；**没回执 → 如实说「不知道有没有送到」，不许说「已送达」** |
+
+- `rtc-due` 只把文本交给宿主，投递发生在它退出之后，它看不到结果——所以「已发出」和「已送达」之间必须有回执才算数。
+- 未送达（回执 `fail` 或无回执）→ 按 `../../docs/troubleshooting.md` §2.2 查投递回执、§2.1 配第二渠道（`--failure-deliver`）；别把「任务 completed」当成送达。
+- 宿主投递成功后写回执（失败写 `--result fail --error "原因"`）：
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --window <窗口id> --target <渠道> --result ok
+```
+
+- 回执是「用户真的收到了」的唯一证据，**文件存在不算**（§6.2.1）。
+- 这条链路适用于**普通提醒**，不只 `rtc-report`：宿主每投一条就补一行 `delivery-record`，模型被问到送达情况时查 `delivery`。
 
 ## §7 禁止
 
@@ -344,6 +391,9 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} delivery-record --windo
 - ❌ 打开或手改任何名字带 `.example` / `.md` 的文件（`rules/routines.example.md`、`rules/routines.md` 都是模板，不是运行配置）
 - ❌ 读到文件不一致就「顺手修好」
 - ❌ 反问用户「刚才响了吗 / 你确认了吗」——先读 `AGENTS.md` 的简报块（§6.1）
+- ❌ 遇事先反问用户、让用户做选择（「要不要我帮你设一个 / 你想怎么安排」）——凡是跑 `rtc now` / 读简报块就能查到的，先配置好行程再直接答；查不到只说「还没配置 / 查不到」，不抛选择题（§0）
+- ❌ 无周期词却默认建周期 / 长窗口——「X 点提醒我」走 `rtc_once.py`，只有「每天 / 每周 / 工作日 / 一直」才走 `add-window`（§3）；默认建长窗口会反复响、天天响、响个没完
+- ❌ 没查回执就说「已送达」——`delivery.log` 没有回执时只能说「不知道有没有送到」（§6.3）
 - ❌ 连续响超过 `expectFires` 次（到上限就判 missed）——但**上限只管当天这一次**：到上限后静默是正常收口，不是「以后都不响」；第二天 `plan` 会重建新的 `pending` 窗口照常响，不要因此停任务或改时刻表
 - ❌ 在非窗口时间发任何消息
 
