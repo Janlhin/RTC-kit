@@ -147,5 +147,67 @@ class TestAckPolicyNone(RtcCase):
         self.assertEqual(w["missedReason"], "window_expired")
 
 
+class TestAckPolicyOptional(RtcCase):
+    """#171：optional 确认可选——未 ack 不记 missed，简报标「未确认」但不进漏响。"""
+
+    def test_optional_fire_stays_ringing(self):
+        self.write_routine(_routine_with_policy("optional"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        rc, _, err = self.cli("due", now="2026-11-10T07:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertEqual(w["state"], "ringing")
+        self.assertEqual(w["fireCount"], 1)
+        self.assertIsNone(w.get("missedReason"))
+
+    def test_optional_expired_unacked_not_missed(self):
+        self.write_routine(_routine_with_policy("optional"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        self.assertEqual(self.cli("due", now="2026-11-10T07:05:00+08:00")[0], 0)
+        rc, _, err = self.cli("due", now="2026-11-10T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertNotEqual(w["state"], "missed")
+        self.assertIsNone(w.get("missedReason"))
+
+    def test_optional_never_fired_expires_to_skipped(self):
+        self.write_routine(_routine_with_policy("optional"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        rc, _, err = self.cli("due", now="2026-11-10T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertEqual(w["state"], "skipped")
+        self.assertIsNone(w.get("missedReason"))
+
+    def test_optional_shown_unconfirmed_not_in_unsettled_or_missed(self):
+        self.write_routine(_routine_with_policy("optional"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        self.assertEqual(self.cli("due", now="2026-11-10T07:05:00+08:00")[0], 0)
+        rc, out, err = self.cli("brief")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("未确认", out)
+        self.assertNotIn("欠着的", out)
+        self.assertIn("漏 0 条", out)
+
+    def test_optional_ack_still_works(self):
+        self.write_routine(_routine_with_policy("optional"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        self.assertEqual(self.cli("due", now="2026-11-10T07:05:00+08:00")[0], 0)
+        rc, _, err = self.cli("ack", "--text", "起了", now="2026-11-10T07:06:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("wake")["state"], "acked")
+
+    def test_optional_rollover_not_archived_as_missed(self):
+        self.write_routine(_routine_with_policy("optional"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        rc, _, err = self.cli("due", now="2026-11-11T06:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+        history = self.state().get("history", [])
+        old = [h for h in history if h.get("id") == "wake" and h.get("date") == "2026-11-10"]
+        self.assertTrue(old)
+        self.assertNotEqual(old[-1]["state"], "missed")
+        self.assertIsNone(old[-1].get("missedReason"))
+
+
 if __name__ == "__main__":
     unittest.main()

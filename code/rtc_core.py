@@ -1377,7 +1377,7 @@ def build_windows(
             "ackedAt": None,
             "ackText": None,
             "missedAt": None,
-            "missedReason": "late_plan" if expired and ack_policy(w) != "none" else None,
+            "missedReason": ("late_plan" if expired and ack_policy(w) not in ("none", "optional") else None),
             "ackHint": (w.get("ackHints") or ["知道了"])[0],
             "format": w.get("format"),
             "oneOff": one_off or is_review,
@@ -1613,8 +1613,9 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
         state = w.get("state")
         reason = w.get("missedReason")
         if state in {"pending", "ringing"}:
-            if ack_policy(w) == "none":
-                # 播报型：日切仍未回话不算漏响；已投递记 delivered，没响过记 skipped。
+            if ack_policy(w) in ("none", "optional"):
+                # 播报型 / 可选确认：日切仍未回话不算漏响；已投递记 delivered，
+                # 没响过记 skipped。
                 state = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
                 reason = None
             else:
@@ -2720,9 +2721,9 @@ def _due_eval(
                     w["state"] = "skipped"
                     w["missedReason"] = "covered_by_receipt"
                 missed_changes.append((w["id"], prior))
-            elif ack_policy(w) == "none":
-                # 播报型：开过口就算送到；一次都没响过记 skipped。两种都不写
-                # missedReason，不进漏响 / 欠着 / stats missed 口径（#171）。
+            elif ack_policy(w) in ("none", "optional"):
+                # 播报型 / 可选确认：开过口就算送到；一次都没响过记 skipped。
+                # 两种都不写 missedReason，不进漏响 / 欠着 / stats missed 口径（#171）。
                 w["state"] = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
                 w.pop("missedReason", None)
                 w.pop("missedAt", None)

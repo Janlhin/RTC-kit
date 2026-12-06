@@ -929,6 +929,21 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
         more = "" if len(unsettled) <= 3 else f"，等 {len(unsettled)} 条"
         lines.append("欠着的：" + "、".join(words) + more)
 
+    # 可选确认：送到了但没回话，单列「未确认」——不是漏响，不进欠着口径。
+    unconfirmed = [
+        w
+        for w in windows
+        if core.ack_policy(w) == "optional"
+        and w.get("state") in {"ringing", "delivered"}
+        and not w.get("ackedAt")
+    ]
+    if unconfirmed:
+        words = [
+            f"{_hhmm(w.get('start'))} {w['label']}（响 {w.get('fireCount', 0)} 次，未确认）"
+            for w in sorted(unconfirmed, key=key)[:3]
+        ]
+        lines.append("未确认：" + "、".join(words))
+
     if pending:
         rest = sorted(pending, key=key)
         nxt = rest[0]
@@ -1038,7 +1053,14 @@ def _tasks_today() -> list[str]:
 
 def _window_tally(state: dict[str, Any]) -> dict[str, Any]:
     wins = state.get("windows") or []
-    tally: dict[str, Any] = {"windows": len(wins), "fires": 0, "acked": [], "missed": [], "pending": []}
+    tally: dict[str, Any] = {
+        "windows": len(wins),
+        "fires": 0,
+        "acked": [],
+        "missed": [],
+        "pending": [],
+        "unconfirmed": [],
+    }
     for w in wins:
         # 早报兜底窗口是技术性守卫（防模型没交付），不是给人看的提醒，不进统计
         if w.get("format") == "report-fallback":
@@ -1047,7 +1069,11 @@ def _window_tally(state: dict[str, Any]) -> dict[str, Any]:
         tally["fires"] += int(w.get("fireCount") or 0)
         st = w.get("state")
         if st in ("acked", "delivered"):
-            tally["acked"].append(w)
+            # optional 已送达但没回话：单独挂「未确认」，不算已确认，也不算漏响（#171）。
+            if st == "delivered" and core.ack_policy(w) == "optional" and not w.get("ackedAt"):
+                tally["unconfirmed"].append(w)
+            else:
+                tally["acked"].append(w)
         elif st == "missed":
             tally["missed"].append(w)
         elif st != "skipped":
@@ -1203,6 +1229,14 @@ def build_digest(
         lines.extend(
             _bullets([f"{_span_text(w)} 已确认" for w in tally["acked"]], "（还没有确认过任何一条）")
         )
+        if tally["unconfirmed"]:
+            lines.append("🟡 未确认：")
+            lines.extend(
+                _bullets(
+                    [f"{_hhmm(w['start'])} {w['label']}（可选确认，未回话）" for w in tally["unconfirmed"]],
+                    "",
+                )
+            )
         lines.append("❓ 需要做什么：")
         todo = []
         for w in tally["pending"]:
@@ -1214,6 +1248,14 @@ def build_digest(
         lines = [f"📋 {_label_plain(hit, '📋')} — {now.date().isoformat()}"]
         lines.append("✅ 已完成：")
         lines.extend(_bullets([f"{_span_text(w)} {w['label']}" for w in tally["acked"]], "（没有确认的）"))
+        if tally["unconfirmed"]:
+            lines.append("🟡 未确认：")
+            lines.extend(
+                _bullets(
+                    [f"{_hhmm(w['start'])} {w['label']}（可选确认，未回话）" for w in tally["unconfirmed"]],
+                    "",
+                )
+            )
         lines.append("❌ 未完成：")
         lines.extend(
             _bullets(
