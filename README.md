@@ -2,6 +2,15 @@
 
 **一套可复用的「提醒 + 任务 + 判断」规则包。** 它不是应用，也不是服务——是一组 Markdown 规则、技能说明和机器可读的 JSON Schema，装进任意兼容的 agent 运行时即可使用；也可以作为将来自行开发软件的规格书。
 
+<table align="center">
+  <tr>
+    <td align="center">
+      <h2 align="center">特别感谢我的朋友 <a href="https://github.com/nqble">@nqble</a></h2>
+      <p><strong>布尔判定思路 · 2026-11 外部审计</strong></p>
+    </td>
+  </tr>
+</table>
+
 > 这个仓库是**干净模板**：所有个人信息、真实作息、本机路径、账号与投递目标都已替换成 `{{占位符}}`。
 > 仓库里没有任何人的实际使用数据。
 
