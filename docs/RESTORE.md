@@ -17,6 +17,10 @@
 {{TARGET_DIR_2}}/RTC-YYYYMMDD.zip
 ```
 
+如果 `rules/backup.json` 配了 `zipPrefix`，文件名会是
+`<zipPrefix>-YYYYMMDD.zip`；下面的 `RTC-*.zip` 示例按默认前缀写，替换成你的前缀即可。
+旧 `RTC-` 包仍可读。
+
 > 平时优先从 Git 仓库恢复（`git clone` 后根目录就是最新状态，`git log` 可回过去），
 > 见 [troubleshooting.md](troubleshooting.md) §8.4。本文的 zip 流程用于 Git 仓库
 > 本身也坏掉时的冷备恢复。

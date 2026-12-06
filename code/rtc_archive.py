@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -34,6 +35,7 @@ BACKUP_CFG = "rules/backup.json"
 BACKUP_MARK = "state/.backup-last.json"
 
 BACKUP_GLOB = "RTC-*.zip"
+BACKUP_PREFIX = "RTC"
 
 BACKUP_KEEP = 30
 
@@ -121,15 +123,51 @@ def zip_every_days() -> int:
     return BACKUP_ZIP_EVERY_DAYS
 
 
-def _zip_day(path: Path) -> date | None:
-    """从 `RTC-YYYYMMDD.zip` 解析日期；不是这个格式就忽略。"""
-    raw = path.stem.removeprefix("RTC-")
-    if len(raw) != 8 or not raw.isdigit():
-        return None
-    try:
-        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:]))
-    except ValueError:
-        return None
+def zip_prefix() -> str:
+    """zip 文件名前缀；默认 ``RTC``，可用 ``zipPrefix`` 改成仓库名。
+
+    前缀只影响本地冷备的显示名，不影响归档内容。挡掉路径分隔符和 Windows
+    文件名非法字符，避免配置写错时把文件写到别的目录，或生成打不开的名字。
+    """
+    cfg = core.WORKSPACE / BACKUP_CFG
+    if cfg.exists():
+        try:
+            data = core.load_json(cfg)
+            if isinstance(data, dict):
+                raw = data.get("zipPrefix")
+                if isinstance(raw, str):
+                    prefix = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", raw.strip()).strip(" .")
+                    if prefix:
+                        return prefix
+        except (core.Validation, ValueError, TypeError, OSError):
+            pass
+    return BACKUP_PREFIX
+
+
+def _zip_globs(prefix: str | None = None) -> list[str]:
+    """当前前缀的 glob；顺带认识旧版 ``RTC-`` 文件，升级后旧包还能滚动清理。"""
+    current = prefix or zip_prefix()
+    globs = [f"{current}-*.zip"]
+    if current != BACKUP_PREFIX:
+        globs.append(BACKUP_GLOB)
+    return globs
+
+
+def _zip_day(path: Path, prefix: str | None = None) -> date | None:
+    """从 ``<前缀>-YYYYMMDD.zip`` 解析日期；旧版 ``RTC-`` 也认。"""
+    prefixes = list(dict.fromkeys([prefix or zip_prefix(), BACKUP_PREFIX]))
+    for p in prefixes:
+        head = p + "-"
+        if not path.stem.startswith(head):
+            continue
+        raw = path.stem[len(head) :]
+        if len(raw) != 8 or not raw.isdigit():
+            return None
+        try:
+            return date(int(raw[:4]), int(raw[4:6]), int(raw[6:]))
+        except ValueError:
+            return None
+    return None
 
 
 def zip_due(targets: list[Path], today: date, every_days: int) -> bool:
@@ -141,16 +179,21 @@ def zip_due(targets: list[Path], today: date, every_days: int) -> bool:
     if not targets or every_days <= 0:
         return False
     stamp = today.strftime("%Y%m%d")
-    today_exists = [(target / f"RTC-{stamp}.zip").exists() for target in targets]
+    prefix = zip_prefix()
+    today_exists = [
+        (target / f"{prefix}-{stamp}.zip").exists() or (target / f"{BACKUP_PREFIX}-{stamp}.zip").exists()
+        for target in targets
+    ]
     if any(today_exists):
         return not all(today_exists)
     latest: date | None = None
     for target in targets:
         try:
-            for path in target.glob(BACKUP_GLOB):
-                day = _zip_day(path)
-                if day is not None and (latest is None or day > latest):
-                    latest = day
+            for pattern in _zip_globs(prefix):
+                for path in target.glob(pattern):
+                    day = _zip_day(path, prefix)
+                    if day is not None and (latest is None or day > latest):
+                        latest = day
         except OSError:
             continue
     if latest is None:
@@ -282,8 +325,9 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
         written: list[Path] = []
         existing: list[Path] = []
         errors: list[str] = []
+        prefix = zip_prefix()
         for t in targets:
-            dst = t / f"RTC-{day.replace('-', '')}.zip"
+            dst = t / f"{prefix}-{day.replace('-', '')}.zip"
             if dst.exists():
                 existing.append(dst)
                 continue
@@ -309,10 +353,10 @@ def backup_now(targets: list[Path], keep: int, day: str) -> tuple[list[Path], li
                     pass
                 continue
 
-        # 每个目标盘只留最近 keep 份
+        # 每个目标盘只留最近 keep 份（新旧前缀合并计数）
         for t in targets:
             try:
-                files = sorted(t.glob(BACKUP_GLOB))
+                files = sorted({path for pattern in _zip_globs(prefix) for path in t.glob(pattern)})
                 for old in files[:-keep] if keep > 0 else []:
                     old.unlink()
             except OSError:

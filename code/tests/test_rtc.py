@@ -4613,6 +4613,25 @@ class TestBackup(RtcCase):
         finally:
             shutil.rmtree(target, ignore_errors=True)
 
+    def test_backup_uses_configured_zip_prefix(self):
+        """本地冷备文件名要能跟仓库名一致，而不是永远叫 RTC-*.zip。"""
+        self.write_routine(base_routine())
+        cfg = self.ws / "rules" / "backup.json"
+        cfg.write_text(
+            json.dumps({"targets": [], "keep": 30, "zipPrefix": "Hermes_RTC_Backup"}),
+            encoding="utf-8",
+        )
+        self.cli("plan", now="2026-11-16T08:00:00+08:00")
+        target = Path(tempfile.mkdtemp(prefix="rtc-bk-"))
+        try:
+            rc, out, err = self.cli("backup", "--to", str(target))
+            self.assertEqual(rc, 0, err)
+            names = sorted(p.name for p in target.glob("Hermes_RTC_Backup-*.zip"))
+            today = datetime.now().astimezone().strftime("%Y%m%d")
+            self.assertEqual(names, [f"Hermes_RTC_Backup-{today}.zip"], out)
+        finally:
+            shutil.rmtree(target, ignore_errors=True)
+
     def test_backup_ignores_handmade_copies_in_state_backups(self):
         """实机事故：模型/人 `cp` 出来的 routines.<时间>.json 被当成档案收走，
         归档里于是出现两份 routines（一份 10 窗口一份 7 窗口），没人分得清哪份是真的。

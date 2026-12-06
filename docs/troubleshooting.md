@@ -305,6 +305,10 @@ D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
   archive/2026-11-16/                # 旧版日期快照，保留不删
 ```
 
+冷备文件名默认是 `RTC-YYYYMMDD.zip`；如果想让本地包跟仓库同名，可在
+`rules/backup.json` 写 `"zipPrefix": "Hermes_RTC_Backup"`，生成
+`Hermes_RTC_Backup-YYYYMMDD.zip`。旧 `RTC-` 包仍能被识别和滚动清理，不会因为改名丢历史。
+
 **里面装了什么**：`rules/routines.json`、`state/alarms.json`、`state/routine-seal.json`、
 全部 `state/schedule/*.json`、`state/backups/` 下程序自己写的三类 routines 底稿与
 `tasks.*.md` 底稿、**`state/metrics.db` 与它的文本导出 `state/metrics.sql`**、`AGENTS.md`、`tasks.md`，
