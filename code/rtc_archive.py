@@ -523,11 +523,39 @@ def git_archive_config() -> dict[str, Any]:
     return g if isinstance(g, dict) else {}
 
 
+# git 的常见落点：宿主 cron / 桌面应用拉起的进程，PATH 往往比用户 shell 干净，
+# 只有 Program Files 这种机器级路径也未必被继承。PATH 找不到时按这些绝对路径兜底，
+# 免得「装了 git 却报 git 不可用」。
+_GIT_CANDIDATES = (
+    r"C:\Program Files\Git\cmd\git.exe",
+    r"C:\Program Files (x86)\Git\cmd\git.exe",
+    r"C:\Program Files\Git\bin\git.exe",
+    "/usr/bin/git",
+    "/usr/local/bin/git",
+    "/opt/homebrew/bin/git",
+)
+
+
+def git_exe() -> str:
+    """定位 git 可执行文件：PATH 优先，再试常见安装路径，最后退回裸名 "git"。"""
+    found = shutil.which("git")
+    if found:
+        return found
+    candidates = list(_GIT_CANDIDATES)
+    local = Path.home() / "AppData" / "Local" / "Programs" / "Git" / "cmd" / "git.exe"
+    candidates.append(str(local))
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file():
+            return str(p)
+    return "git"
+
+
 def _git(args: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str]:
     try:
         p = subprocess.run(
             [
-                "git",
+                git_exe(),
                 "-c",
                 "user.name=RTC",
                 "-c",
