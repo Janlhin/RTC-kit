@@ -69,6 +69,7 @@ npx ajv-cli validate -s contract/routine.schema.json -d /tmp/routines.json \
 | `dateTypes` | 哪种日期类型响（工作日 / 周末 / 节假日） | `["weekday"]` |
 | `validFrom` / `validUntil` | 哪一段时间内有效（闭区间） | `2026-11-10` – `2026-12-31` |
 | `oneOff` | 只响一次，送达即完成 | `true` |
+| `ackPolicy` | 确认策略：`required`=必须确认（缺省）；`none`=播报型，开火即完成；`optional`=确认可选 | `"none"` |
 | `preRemind` | 当天 `start` 之前多久先响一次（可选） | `"30m"` / `"1h"` |
 | `ddlLadder` | 截止前的阶梯预警点（可选，仅倒计时窗口） | `["24h", "12h"]` |
 

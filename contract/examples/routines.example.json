@@ -28,6 +28,7 @@
       "intervalMin": 5,
       "expectFires": 1,
       "ackHints": ["{{ACK_WORD_C}}"],
+      "ackPolicy": "optional",
       "dueDate": "{{DATE_DUE}}",
       "ddlLadder": ["24h", "12h"]
     },
@@ -47,6 +48,7 @@
       "end": "{{NOON_END}}",
       "intervalMin": 5,
       "expectFires": 6,
+      "ackPolicy": "none",
       "ackHints": ["{{ACK_WORD_C}}", "{{ACK_WORD_D}}"]
     },
     {

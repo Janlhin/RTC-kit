@@ -466,6 +466,7 @@ _ROUTINE_KEYS = ("version", "alarmWindows", "dateTypes")
 _WINDOW_KEYS = frozenset(
     {
         "ackHints",
+        "ackPolicy",
         "canceled",
         "checklist",
         "checklistRepeat",
@@ -510,9 +511,15 @@ def parse_duration_minutes(value: Any, *, field: str, window_id: str | None = No
     return n if m.group(2) == "m" else n * 60
 
 
+ACK_POLICIES = ("required", "none", "optional")
+
+
 def _check_window_policy(w: dict[str, Any]) -> None:
     """提前提醒 / 阶梯策略的形状校验。缺省字段不参与判定，旧配置行为不变。"""
     wid = w.get("id")
+    policy = w.get("ackPolicy")
+    if policy is not None and policy not in ACK_POLICIES:
+        raise Validation(f"窗口 {wid or '?'} 的 ackPolicy 应为 required | none | optional，实际是 {policy!r}")
     if w.get("preRemind") is not None:
         parse_duration_minutes(w["preRemind"], field="preRemind", window_id=wid)
     ladder = w.get("ddlLadder")
@@ -3973,6 +3980,8 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["intervalMin"] = args.interval
     if args.ack:
         w["ackHints"] = list(args.ack)
+    if getattr(args, "ack_policy", None) is not None:
+        w["ackPolicy"] = args.ack_policy
     if getattr(args, "checklist", None) is not None:
         # 清单只能走命令写入：手改 routines.json 会触发 handedit 告警（#147）。
         w["checklist"] = [str(x).strip() for x in args.checklist if str(x).strip()]
@@ -5032,6 +5041,12 @@ def main(argv: list[str] | None = None) -> int:
         help="显式覆盖响铃次数（需与窗口算术一致）",
     )
     saw.add_argument("--ack", action="append", help="确认词，可重复")
+    saw.add_argument(
+        "--ack-policy",
+        dest="ack_policy",
+        choices=["required", "none", "optional"],
+        help="确认策略：required=必须确认（缺省）；none=播报型，开火即完成；optional=确认可选",
+    )
     saw.add_argument(
         "--checklist",
         action="append",
