@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -22,6 +23,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
+import rtc_core as core  # noqa: E402
 from test_rtc import RtcCase, base_routine  # noqa: E402
 
 
@@ -101,6 +103,75 @@ class TestDueDryRun(RtcCase):
         self.assertIn(w["state"], {"ringing", "delivered"})
         self.assertEqual(w["fireCount"], 1)
         self.assertEqual(self.state()["rev"], 2)
+
+    def _seed_heavy_history(self) -> Path:
+        """铺一份「判定不读、但真实工作区里很占地方」的历史，返回程序底稿路径。"""
+        old = self.ws / "archive" / "2026-01-01"
+        old.mkdir(parents=True)
+        (old / "alarms.snapshot.json").write_text("{}", encoding="utf-8")
+        (old / "tasks.md").write_text("# 旧归档", encoding="utf-8")
+        backups = self.ws / "state" / "backups"
+        backups.mkdir(parents=True, exist_ok=True)
+        (backups / "tasks.2026-01-01.md").write_text("# 底稿", encoding="utf-8")
+        (backups / "routines.corrupt-20260101-000000.json").write_text("{", encoding="utf-8")
+        (backups / "routines.handedit-20260101-000000.json").write_text("{}", encoding="utf-8")
+        # 自愈要读的那份底稿：内容与当前时刻表一致，模拟 plan 封存后的状态。
+        keep = backups / "routines.program-last.json"
+        keep.write_text((self.ws / "rules" / "routines.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (self.ws / ".git").mkdir()
+        (self.ws / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        cache = self.ws / "rules" / "__pycache__"
+        cache.mkdir()
+        (cache / "rtc_core.cpython-313.pyc").write_bytes(b"\x00")
+        (self.ws / "rules" / "stray.pyc").write_bytes(b"\x00")
+        return keep
+
+    def test_shadow_skips_archive_git_and_caches(self):
+        keep = self._seed_heavy_history()
+        before = _snapshot(self.ws)
+        core.set_workspace(self.ws)
+        shadow = core._dry_run_shadow()
+        try:
+            self.assertFalse((shadow / "archive").exists(), "archive/ 不该进影子副本")
+            self.assertFalse((shadow / ".git").exists(), ".git/ 不该进影子副本")
+            self.assertEqual(list(shadow.rglob("__pycache__")), [], "__pycache__ 不该进影子副本")
+            self.assertEqual(list(shadow.rglob("*.pyc")), [], "*.pyc 不该进影子副本")
+            kept_dir = shadow / "state" / "backups"
+            self.assertEqual(
+                sorted(p.name for p in kept_dir.iterdir()),
+                ["routines.program-last.json"],
+                "state/backups 只该留下时刻表自愈要读的那份底稿",
+            )
+            self.assertEqual(
+                (kept_dir / keep.name).read_text(encoding="utf-8"),
+                keep.read_text(encoding="utf-8"),
+                "底稿内容要原样搬进副本",
+            )
+            self.assertEqual(
+                (shadow / "rules" / "routines.json").read_text(encoding="utf-8"),
+                (self.ws / "rules" / "routines.json").read_text(encoding="utf-8"),
+                "判定输入（时刻表）必须原样搬进副本",
+            )
+            self.assertTrue((shadow / "state" / "alarms.json").is_file(), "账本必须原样搬进副本")
+        finally:
+            shutil.rmtree(shadow, ignore_errors=True)
+        self.assertEqual(_changed(before, _snapshot(self.ws)), [], "造影子副本不该改真实工作区")
+
+    def test_shadow_keeps_self_heal_backup(self):
+        # 时刻表被写坏时 dry-run 仍要在副本里自愈：证明那份底稿是判定输入，不能一起排掉。
+        keep = self._seed_heavy_history()
+        corrupt = self.ws / "rules" / "routines.json"
+        corrupt.write_text("{ 坏掉的时刻表", encoding="utf-8")
+        before = _snapshot(self.ws)
+        rc, out, err = self.cli("due", "--dry-run", now="2026-11-10T07:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("从程序底稿自动恢复", out + err)
+        self.assertIn("[dry-run]", out)
+        self.assertEqual(
+            corrupt.read_text(encoding="utf-8"), "{ 坏掉的时刻表", "真实坏文件不该被 dry-run 修掉"
+        )
+        self.assertEqual(_changed(before, _snapshot(self.ws)), [], "dry-run 不该写真实工作区")
+        self.assertTrue(keep.is_file())
 
 
 if __name__ == "__main__":
