@@ -74,5 +74,78 @@ class TestAckPolicyContract(RtcCase):
         self.assertEqual(win["ackPolicy"], "none")
 
 
+def _routine_with_policy(policy: str | None) -> dict:
+    r = base_routine()
+    if policy is not None:
+        r["alarmWindows"][0]["ackPolicy"] = policy
+    return r
+
+
+class TestAckPolicyNone(RtcCase):
+    """#171：none 是播报型——开火即完成，永不记 missed，不进漏响 / 欠着口径。"""
+
+    def test_none_fire_is_delivered_without_ack(self):
+        self.write_routine(_routine_with_policy("none"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        rc, out, err = self.cli("due", now="2026-11-10T07:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertEqual(w["state"], "delivered")
+        self.assertEqual(w["fireCount"], 1)
+        self.assertIsNone(w.get("ackedAt"))
+        # 播报型不教用户回话：文案里不该出现「回复…就不响了」。
+        self.assertNotIn("就不响了", out)
+
+    def test_none_never_fired_expires_to_skipped_not_missed(self):
+        self.write_routine(_routine_with_policy("none"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        rc, _, err = self.cli("due", now="2026-11-10T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertNotEqual(w["state"], "missed")
+        self.assertIsNone(w.get("missedReason"))
+
+    def test_none_fired_then_expired_stays_delivered(self):
+        self.write_routine(_routine_with_policy("none"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        self.assertEqual(self.cli("due", now="2026-11-10T07:05:00+08:00")[0], 0)
+        rc, _, err = self.cli("due", now="2026-11-10T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertEqual(w["state"], "delivered")
+        self.assertIsNone(w.get("missedReason"))
+
+    def test_none_excluded_from_brief_unsettled_and_missed(self):
+        self.write_routine(_routine_with_policy("none"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        self.assertEqual(self.cli("due", now="2026-11-10T08:00:00+08:00")[0], 0)
+        rc, out, err = self.cli("brief")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("欠着的", out)
+        self.assertIn("漏 0 条", out)
+
+    def test_none_rollover_not_archived_as_missed(self):
+        self.write_routine(_routine_with_policy("none"))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        # 跨日第一轮 due 触发日切归档；播报型没回话也不能记 missed。
+        rc, _, err = self.cli("due", now="2026-11-11T06:05:00+08:00")
+        self.assertEqual(rc, 0, err)
+        history = self.state().get("history", [])
+        old = [h for h in history if h.get("id") == "wake" and h.get("date") == "2026-11-10"]
+        self.assertTrue(old, "旧窗口应进历史归档")
+        self.assertNotEqual(old[-1]["state"], "missed")
+        self.assertIsNone(old[-1].get("missedReason"))
+
+    def test_required_expired_still_missed(self):
+        # 对照：缺省 required 路径行为逐字节不变（回归护栏）。
+        self.write_routine(_routine_with_policy(None))
+        self.assertEqual(self.cli("plan", now=PLAN_NOW)[0], 0)
+        rc, _, err = self.cli("due", now="2026-11-10T08:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        w = self.window("wake")
+        self.assertEqual(w["state"], "missed")
+        self.assertEqual(w["missedReason"], "window_expired")
+
+
 if __name__ == "__main__":
     unittest.main()

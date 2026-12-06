@@ -898,11 +898,15 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
     ringing = [w for w in windows if w.get("state") == "ringing"]
     pending = [w for w in windows if w.get("state") == "pending" and key(w) > now.isoformat()]
     # 欠着的：过期没确认的，以及已经到点但系统还没标 missed 的。
+    # none / optional 策略不要求回话，不进欠着与漏响口径（#171）。
     unsettled = [
         w
         for w in windows
-        if w.get("state") == "missed"
-        or (w.get("state") == "pending" and (w.get("start") or "") <= now.isoformat())
+        if core.ack_policy(w) == "required"
+        and (
+            w.get("state") == "missed"
+            or (w.get("state") == "pending" and (w.get("start") or "") <= now.isoformat())
+        )
     ]
     done = [w for w in windows if w.get("state") in ("acked", "delivered", "missed", "skipped", "cancelled")]
 
@@ -949,7 +953,7 @@ def render_brief(routine: dict[str, Any], state: dict[str, Any] | None, now: dat
 
     fires = sum(int(w.get("fireCount") or 0) for w in windows)
     settled = sum(1 for w in windows if w.get("state") in ("acked", "delivered"))
-    missed = sum(1 for w in windows if w.get("state") == "missed")
+    missed = sum(1 for w in windows if w.get("state") == "missed" and core.ack_policy(w) == "required")
     lines.append(f"今天的账：计划 {len(windows)} 条 · 响 {fires} 次 · 确认 {settled} 条 · 漏 {missed} 条")
     return lines
 

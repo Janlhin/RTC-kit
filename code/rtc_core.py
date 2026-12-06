@@ -514,6 +514,12 @@ def parse_duration_minutes(value: Any, *, field: str, window_id: str | None = No
 ACK_POLICIES = ("required", "none", "optional")
 
 
+def ack_policy(w: dict[str, Any]) -> str:
+    """窗口确认策略；缺字段 / 非法值一律按 required 兜底（旧行为不变）。"""
+    policy = w.get("ackPolicy")
+    return policy if policy in ("none", "optional") else "required"
+
+
 def _check_window_policy(w: dict[str, Any]) -> None:
     """提前提醒 / 阶梯策略的形状校验。缺省字段不参与判定，旧配置行为不变。"""
     wid = w.get("id")
@@ -1371,7 +1377,7 @@ def build_windows(
             "ackedAt": None,
             "ackText": None,
             "missedAt": None,
-            "missedReason": "late_plan" if expired else None,
+            "missedReason": "late_plan" if expired and ack_policy(w) != "none" else None,
             "ackHint": (w.get("ackHints") or ["知道了"])[0],
             "format": w.get("format"),
             "oneOff": one_off or is_review,
@@ -1382,6 +1388,8 @@ def build_windows(
             "checked": [],
         }
         # 策略字段只在配置了才落状态：旧配置的账本形状与旧版逐字节一致。
+        if w.get("ackPolicy"):
+            entry["ackPolicy"] = w["ackPolicy"]
         if w.get("preRemind"):
             entry["preRemind"] = w["preRemind"]
             entry["preRemindFiredAt"] = None
@@ -1605,8 +1613,13 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
         state = w.get("state")
         reason = w.get("missedReason")
         if state in {"pending", "ringing"}:
-            state = "missed"
-            reason = reason or "day_rollover"
+            if ack_policy(w) == "none":
+                # 播报型：日切仍未回话不算漏响；已投递记 delivered，没响过记 skipped。
+                state = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
+                reason = None
+            else:
+                state = "missed"
+                reason = reason or "day_rollover"
         hist.append(
             {
                 "date": plan_date,
@@ -2540,7 +2553,7 @@ def _due_message(
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             print(f"digest: 摘要生成失败（{type(e).__name__}: {e}），本次用普通提醒", file=sys.stderr)
         else:
-            if hit.get("expectFires", 1) > 1 and n < hit["expectFires"]:
+            if ack_policy(hit) != "none" and hit.get("expectFires", 1) > 1 and n < hit["expectFires"]:
                 lines.append(f"回复「{hit['ackHint']}」就不响了。")
             return lines
     head = f"{hit['label']} —— {now.strftime('%H:%M')}"
@@ -2575,8 +2588,8 @@ def _due_message(
         # 清单只在第一次响时教一遍怎么勾，之后靠「还剩 N 项」自己看
         if n == 1:
             lines.append(f"逐项说「{items[0]['label']}拿到了」；全部打完说「{hit['ackHint']}」")
-    elif hit.get("expectFires", 1) > 1 and (n == 1 or n == hit["expectFires"]):
-        # 只响一次的提醒：送达即完成，说「回复就不响了」纯属添乱。
+    elif ack_policy(hit) != "none" and hit.get("expectFires", 1) > 1 and (n == 1 or n == hit["expectFires"]):
+        # 只响一次 / 播报型提醒：送达即完成，说「回复就不响了」纯属添乱。
         # 会反复响的：第一次教一遍，最后一次再提醒一遍怎么停，中间靠「第 N 次」自己看。
         lines.append(f"回复「{hit['ackHint']}」就不响了。")
     return lines
@@ -2706,11 +2719,18 @@ def _due_eval(
                 else:
                     w["state"] = "skipped"
                     w["missedReason"] = "covered_by_receipt"
+                missed_changes.append((w["id"], prior))
+            elif ack_policy(w) == "none":
+                # 播报型：开过口就算送到；一次都没响过记 skipped。两种都不写
+                # missedReason，不进漏响 / 欠着 / stats missed 口径（#171）。
+                w["state"] = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
+                w.pop("missedReason", None)
+                w.pop("missedAt", None)
             else:
                 w["state"] = "missed"
                 w["missedAt"] = now.isoformat()
                 w["missedReason"] = "window_expired"
-            missed_changes.append((w["id"], prior))
+                missed_changes.append((w["id"], prior))
             changed = True
 
     # 1b) 提前提醒 / 截止阶梯：锚点在普通 [start, end] 区间之外，单独判定、
@@ -2850,8 +2870,9 @@ def _due_eval(
         w["state"] = "ringing"
         w["fireCount"] = int(w["fireCount"]) + 1
         w["lastFiredAt"] = now.isoformat()
-        if w.get("oneOff"):
-            # 一次性提醒：送达即完成，不需要等确认（对应旧系统 deleteAfterRun 语义）
+        if w.get("oneOff") or ack_policy(w) == "none":
+            # 一次性提醒 / 播报型：送达即完成，不需要等确认（对应旧系统
+            # deleteAfterRun 语义；none 策略开火即收口，永不记 missed）。
             w["state"] = "delivered"
     state["rev"] = rev + 1
     try:
