@@ -119,7 +119,7 @@ sequenceDiagram
   autonumber
   participant U as 用户
   participant M as 模型 + 技能
-  participant C as rtc.py
+  participant C as RTC 命令
   participant F as 文件 / 数据库
   participant H as 宿主 cron / 投递
 
