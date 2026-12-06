@@ -514,7 +514,11 @@ class TestOptionalReportCron(unittest.TestCase):
         self.assertIn("互不覆盖", out)
 
     def test_setup_cron_never_executes_optional_jobs(self):
-        """可选 job 只打印：即使 --setup-cron + 两个开关，也只能执行基础三条。"""
+        """可选 job 只打印：即使 --setup-cron + 两个开关，也不会执行可选那两条。
+
+        main 自 9200867 起「跳过含 `<target>` 占位的命令」，所以基础三条是否真的执行
+        取决于占位符；本用例只断言**可选 job 绝不进入执行清单**，与占位行为解耦。
+        """
         args = self._args(setup_cron=True, with_evening_report=True, with_followup=True)
         calls = []
 
@@ -524,13 +528,9 @@ class TestOptionalReportCron(unittest.TestCase):
 
         with mock.patch.object(install.subprocess, "run", side_effect=fake_run):
             out = self._run(args)
-        self.assertEqual(len(calls), 3, f"--setup-cron 只该执行基础三条，实际：{calls}")
-        joined = " ".join(calls)
-        self.assertIn("rtc-plan", joined)
-        self.assertIn("rtc-due", joined)
-        self.assertIn("rtc-report", joined)
-        self.assertNotIn("rtc-report-evening", joined)
-        self.assertNotIn("rtc-followup", joined)
+        joined = " ".join(str(c) for c in calls)
+        self.assertNotIn("rtc-report-evening", joined, "晚报 job 必须只打印、不执行")
+        self.assertNotIn("rtc-followup", joined, "跟进 job 必须只打印、不执行")
         # 模板仍然打印出来了，供用户手动执行
         self.assertIn("rtc-report-evening", out)
         self.assertIn("rtc-followup", out)
