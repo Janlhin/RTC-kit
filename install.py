@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""RTC-kit 安装接地器（install grounding）。
+"""Rules_Todo_Cron 安装接地器（install grounding）。
 
-把 RTC-kit 接到一个 Harness（如 Nous Hermes Agent）上，让模型从安装起就拿到
+把 Rules_Todo_Cron 接到一个 Harness（如 Nous Hermes Agent）上，让模型从安装起就拿到
 "真实路径 + 命令接口"，而不是去猜该改哪个文件、或手改 JSON。
 
 用户视角只有一条命令：装完之后，两分钟内会在他的渠道里收到一条测试提醒。
@@ -765,7 +765,7 @@ def run(args: argparse.Namespace) -> int:
 
 def main() -> int:
     _ensure_utf8_stdio()
-    ap = argparse.ArgumentParser(description="RTC-kit 安装接地器")
+    ap = argparse.ArgumentParser(description="Rules_Todo_Cron 安装接地器")
     ap.add_argument("--workspace", required=True, help="RTC 工作区目录（rules/routines.json 将在此）")
     ap.add_argument(
         "--harness-scripts-dir", default=None, help="Harness 的 scripts 目录（默认 ~/.hermes/scripts）"

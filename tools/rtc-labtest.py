@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RTC-kit 实机自检 —— 一条命令跑完所有复杂场景。
+"""Rules_Todo_Cron 实机自检 —— 一条命令跑完所有复杂场景。
 
 设计要点
   1. 逻辑层全部在**隔离沙箱**里跑（每个用例一个干净 workspace，拷贝你真实的 routines.json），
@@ -808,7 +808,7 @@ def report(lab: Lab, out: Path) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="RTC-kit 实机自检（沙箱逻辑 + 可选实机投递）")
+    ap = argparse.ArgumentParser(description="Rules_Todo_Cron 实机自检（沙箱逻辑 + 可选实机投递）")
     ap.add_argument("--scripts-dir", default=str(DEFAULT_SCRIPTS), help="宿主 scripts 目录")
     ap.add_argument("--workspace", default=str(DEFAULT_WS), help="RTC 工作区")
     ap.add_argument("--live", action="store_true", help="追加实机投递验证（会真发提醒）")
@@ -829,7 +829,7 @@ def main() -> int:
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     root = Path(tempfile.mkdtemp(prefix=f"rtc-lab-{stamp}-"))
-    print(f"RTC-kit 实机自检  {datetime.now():%Y-%m-%d %H:%M:%S}")
+    print(f"Rules_Todo_Cron 实机自检  {datetime.now():%Y-%m-%d %H:%M:%S}")
     print(f"  scripts = {scripts}\n  workspace = {ws}\n  沙箱 = {root}")
 
     lab = Lab(scripts, ws, root, verbose=a.verbose)

@@ -2,7 +2,7 @@
 
 **一套适配 agent 的「提醒 + 任务 + 判断」规则包。** 它不是另一个 agent，也不是应用或服务——是一组 Markdown 规则、技能说明和机器可读的 JSON Schema，装进任意能执行命令、能配置周期调度的 agent 宿主即可使用；也可以作为将来自行开发软件的规格书。
 
-> 简称 **RTC**。GitHub 仓库地址暂时仍是 `Janlhin/RTC-kit`；改名后旧链接会自动重定向。
+> 简称 **RTC**。GitHub 仓库：[`Janlhin/Rules_Todo_Cron`](https://github.com/Janlhin/Rules_Todo_Cron)。
 
 - **适用**：能执行本地命令、能配置周期调度、能把输出投递给用户的 agent 宿主。
 - **不适用**：只能聊天、不能跑本地命令、不能定时唤醒的纯窗口。

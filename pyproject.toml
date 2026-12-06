@@ -1,7 +1,7 @@
 [project]
 name = "rtc-kit"
 version = "0.1.0"
-description = "RTC-kit：可复用的「提醒 + 任务 + 判断」规则包与确定性脚本"
+description = "Rules_Todo_Cron：适配 agent 的「提醒 + 任务 + 判断」规则包与确定性脚本"
 requires-python = ">=3.11"
 license = { text = "AGPL-3.0-only" }
 

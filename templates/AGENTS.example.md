@@ -73,7 +73,7 @@
 - 在发布前，请搜索现有 issue，并显示确切的仓库、标题、正文以及所有附件以供人工审核。审核前请进行脱敏处理。切勿自动上传 errors.md 或私人记录。如果报告失败，请保留本地记录和草稿；仅此情况不得中断调度。
 - 请勿执行自我惩罚仪式、已读回执打卡或自行臆想的惩罚程序。
 
-详细步骤和完整示例见仓库中的[故障记录与上报](https://github.com/Janlhin/RTC-kit/blob/main/docs/incident-reporting.zh-CN.md)。安装后的工作区无需假设上级目录存在 docs/。
+详细步骤和完整示例见仓库中的[故障记录与上报](https://github.com/Janlhin/Rules_Todo_Cron/blob/main/docs/incident-reporting.zh-CN.md)。安装后的工作区无需假设上级目录存在 docs/。
 
 ---
 

@@ -87,6 +87,8 @@ def uid_for(w: dict[str, Any], start: str) -> str:
     但那种账本本来就是老版本导出的，一致性只能这样保。
     """
     ocid = w.get("ocid")
+    # UID 域保留旧名 `rtc-kit`：已导出的日历事件靠它保持身份稳定，
+    # 不随仓库改名而变，否则同一事件会被客户端当成新事件。
     if ocid:
         return f"{ocid}@rtc-kit"
     return f"{w.get('id', 'win')}-{local_to_ics(start)}@rtc-kit"
@@ -255,7 +257,7 @@ def export_calendar(workspace: Path) -> str:
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
-        "PRODID:-//RTC-kit//Archive Export//ZH",
+        "PRODID:-//Rules_Todo_Cron//Archive Export//ZH",
         "CALSCALE:GREGORIAN",
         "METHOD:PUBLISH",
         "X-WR-CALNAME:RTC 行程归档",
@@ -338,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
 # ===========================================================================
 
 CALENDAR_DIR = Path("calendar")
-PRODID = "-//rtc-kit//CN"
+PRODID = "-//Rules_Todo_Cron//CN"
 
 # Event status 枚举 → VEVENT STATUS（RFC 5545 §3.8.1.11 只认 TENTATIVE /
 # CONFIRMED / CANCELLED；COMPLETED 是 VTODO 语义，日历客户端对 VEVENT 多宽容，
