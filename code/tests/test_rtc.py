@@ -3196,6 +3196,23 @@ class TestBrief(RtcCase):
         self.assertTrue(data["git"], out)
         self.assertEqual(data["errors"], [], out)
 
+    def test_status_explains_weekly_zip_skipped(self):
+        """非 zip 日也要说清楚：Git 在走，只是冷备未到期。"""
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        self._write_backup_mark(
+            date="2026-11-10",
+            at="2026-11-10T17:51:38+08:00",
+            written=0,
+            git=True,
+            errors=[],
+            zip="skipped",
+        )
+        rc, out, err = self.cli("status")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("git 已推送 · zip 未到期", out, out)
+        self.assertNotIn("本地 0 处", out, out)
+
     def test_status_shows_backup_errors(self):
         """部分失败要写清哪一处、为什么，别只说「备份」两个字。"""
         self.write_routine(base_routine())
@@ -3209,7 +3226,7 @@ class TestBrief(RtcCase):
         )
         rc, out, err = self.cli("status")
         self.assertEqual(rc, 0, err)
-        self.assertIn("本地 1 处 · git 未推送 · 错误 1：E: 盘不可写", out, out)
+        self.assertIn("本地 1 处 · git 无变化 · 错误 1：E: 盘不可写", out, out)
         rc, out, err = self.cli("status", "--json")
         self.assertEqual(rc, 0, err)
         data = json.loads(out)["backup"]
@@ -4675,6 +4692,48 @@ class TestBackup(RtcCase):
         finally:
             shutil.rmtree(target, ignore_errors=True)
 
+    def test_zip_cold_backup_is_weekly_not_daily(self):
+        """Git 每天记变更；完整 zip 默认只按间隔打，不是每天都重复打。"""
+        target = Path(tempfile.mkdtemp(prefix="rtc-bk-"))
+        try:
+            (self.ws / "rules" / "backup.json").write_text(
+                json.dumps({"targets": [str(target)], "keep": 30, "zipEveryDays": 7}),
+                encoding="utf-8",
+            )
+            self.write_routine(base_routine())
+            self.cli("plan", now="2026-11-16T08:00:00+08:00")
+            self.assertEqual(self._zip_names(target), ["RTC-20261116.zip"])
+
+            self.cli("plan", now="2026-11-17T08:00:00+08:00")
+            self.assertEqual(self._zip_names(target), ["RTC-20261116.zip"], "第二天不该再打整天 zip")
+
+            self.cli("plan", now="2026-11-23T08:00:00+08:00")
+            self.assertEqual(
+                self._zip_names(target),
+                ["RTC-20261116.zip", "RTC-20261123.zip"],
+                "满 7 天才该补下一份冷备",
+            )
+        finally:
+            shutil.rmtree(target, ignore_errors=True)
+
+    def test_zip_fills_a_target_that_missed_today(self):
+        """一盘成功一盘失败时，下一次要补缺的那盘，不能因为“总有一份”就不管。"""
+        first = Path(tempfile.mkdtemp(prefix="rtc-bk-a-"))
+        second = Path(tempfile.mkdtemp(prefix="rtc-bk-b-"))
+        try:
+            (self.ws / "rules" / "backup.json").write_text(
+                json.dumps({"targets": [str(first), str(second)], "keep": 30, "zipEveryDays": 7}),
+                encoding="utf-8",
+            )
+            (first / "RTC-20261116.zip").write_bytes(b"already there")
+            self.write_routine(base_routine())
+            self.cli("plan", now="2026-11-16T08:00:00+08:00")
+            self.assertEqual(self._zip_names(second), ["RTC-20261116.zip"], "缺的那盘没补上")
+            self.assertEqual((first / "RTC-20261116.zip").read_bytes(), b"already there")
+        finally:
+            shutil.rmtree(first, ignore_errors=True)
+            shutil.rmtree(second, ignore_errors=True)
+
 
 class TestMetricsAutoSync(RtcCase):
     """metrics.db 以前是个摆设：命令在，但没有任何东西去调它。
@@ -4760,7 +4819,7 @@ class TestGitArchive(RtcCase):
             text=True,
             encoding="utf-8",
         )
-        self.assertIn("archive 2026-11-16", log.stdout, "本地镜像没有收到提交")
+        self.assertIn("state 2026-11-16", log.stdout, "本地镜像没有收到提交")
 
     def test_commits_and_pushes_today_archive(self):
         bare = self._bare()
@@ -4781,7 +4840,7 @@ class TestGitArchive(RtcCase):
             text=True,
             encoding="utf-8",
         )
-        self.assertIn("archive", log.stdout, "远端没有收到提交")
+        self.assertIn("state", log.stdout, "远端没有收到提交")
         tree = subprocess.run(
             ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "main"],
             capture_output=True,
@@ -4820,7 +4879,7 @@ class TestGitArchive(RtcCase):
             text=True,
             encoding="utf-8",
         )
-        self.assertIn("archive", log.stdout, "plan 没把档案推进 git")
+        self.assertIn("state", log.stdout, "plan 没把档案推进 git")
 
     def test_unpushed_remote_is_reported(self):
         """远端写错不能假装成功——否则用户以为有备份，其实一个字节都没出去。"""
@@ -4830,6 +4889,39 @@ class TestGitArchive(RtcCase):
         rc, out, err = self.cli("gitarchive")
         self.assertNotEqual(rc, 0, "推不上去还返回 0，等于假成功")
         self.assertIn("失败", err)
+
+    def test_root_tree_tracks_real_changes_not_date_copies(self):
+        """Git 主账本要能看出“今天改了哪一行”，不是每天复制一棵日期树。"""
+        bare = self._bare()
+        vault = self._config(bare)
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-11-16T08:00:00+08:00")
+
+        tree = subprocess.run(
+            ["git", "-C", str(vault), "ls-tree", "-r", "--name-only", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        ).stdout
+        self.assertIn("rules/routines.json", tree)
+        self.assertIn("state/history.db", tree)
+        self.assertNotIn("archive/2026-11-16/rules/routines.json", tree, "新布局不该再复制日期目录")
+
+        routine = self.ws / "rules" / "routines.json"
+        data = json.loads(routine.read_text(encoding="utf-8"))
+        data["alarmWindows"][0]["start"] = "07:30"
+        routine.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        rc, out, err = self.cli("gitarchive")
+        self.assertEqual(rc, 0, f"{out} {err}")
+        changed = subprocess.run(
+            ["git", "-C", str(vault), "show", "--name-only", "--pretty=format:", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        ).stdout
+        self.assertIn("rules/routines.json", changed, "commit 没记录真实改动")
+        self.assertNotIn("archive/", changed, "commit 仍在复制日期树")
 
 
 class TestOnceScriptSeals(RtcCase):

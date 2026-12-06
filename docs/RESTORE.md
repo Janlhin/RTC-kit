@@ -8,12 +8,18 @@
 
 ## 0. 备份长什么样
 
-每天 `rtc-plan` 成功后会顺手打一份 zip，落在 `rules/backup.json` 里写的 `targets` 上（**不写源盘**，同盘不算备份）：
+每天 `rtc-plan` 成功后会把当前档案同步进本地 Git 主账本，根目录就是最新快照；
+完整 zip 默认每 7 天打一份冷备（`zipEveryDays` 可改），落在 `rules/backup.json` 里
+写的 `targets` 上（**不写源盘**，同盘不算备份）：
 
 ```
 {{TARGET_DIR_1}}/RTC-YYYYMMDD.zip
 {{TARGET_DIR_2}}/RTC-YYYYMMDD.zip
 ```
+
+> 平时优先从 Git 仓库恢复（`git clone` 后根目录就是最新状态，`git log` 可回过去），
+> 见 [troubleshooting.md](troubleshooting.md) §8.4。本文的 zip 流程用于 Git 仓库
+> 本身也坏掉时的冷备恢复。
 
 zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是坏了）：
 
@@ -35,6 +41,7 @@ zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是�
 重建即可，不能把缓存当真相。
 
 每个目标盘保留最近 `keep` 份（默认 30），更早的靠 `state/schedule/` 里的快照本身留住。
+Git 主账本则在仓库根目录每天 commit，历史本身不会因为 zip 轮换而丢失。
 
 ---
 
@@ -393,4 +400,4 @@ equal=True
 | 所有 zip 都坏了 | `state/schedule/*.json` 是每日快照，能拿回「每天该有什么」，但拿不回 `rev` 与投递记录 |
 | 快照也没了 | 数据真丢了。重建方式：按 `rules/routines.md` 重写时刻表 → `plan --force`，从今天重新开始记账 |
 | 只有 `rules/routines.json` 坏了 | 不用整份恢复：从任一 zip 里只取这一个文件盖回 `rules/`，再 `plan --force` |
-| 想预防下一次 | 打开 git 归档（`rules/backup.json` 里的 `git` 段），每天会自动 commit 到私有仓，多一层异地副本 |
+| 想预防下一次 | 确认 `rules/backup.json` 里的 `git` 段已配置并推到私有远端；Git 根目录每天 commit，比周度 zip 更细 |

@@ -22,9 +22,9 @@
 
 说明：
   - 本脚本只用标准库，跨平台。
-  - 默认就开三层：本地多盘 zip、本地 Git 镜像（有第二块盘时）、calendar/*.ics；
-    首次 plan/due 时自动写 history.db / metrics.db。没有异地 Git 远端时只本地提交，
-    不会假装推送；要异地备份再往 rules/backup.json 的 git.remotes 里加地址。
+  - 默认就开三层：本地多盘 zip 冷备（默认每 7 天）、本地 Git 主账本（有第二块盘时）、
+    calendar/*.ics；首次 plan/due 时自动写 history.db / metrics.db。没有异地 Git 远端时
+    只本地提交，不会假装推送；要异地备份再往 rules/backup.json 的 git.remotes 里加地址。
   - --no-ics / --no-git 可显式关掉对应默认层。
   - --dry-run 只打印将要做什么，不写任何文件。
   - --setup-cron 会尝试调用 "hermes cron create"；需要网关在跑且已配对渠道，
@@ -281,29 +281,30 @@ def backup_targets_for(workspace: Path) -> list[str]:
 
 
 def default_git_config(targets: list[str]) -> dict[str, Any] | None:
-    """默认 Git 层：在第一个备份盘里建一个本地镜像仓库。
+    """默认 Git 层：在第一个备份盘里建一个本地 Git 主账本。
 
-    这里只做本地镜像，不假装有异地远端：`remotes` 为空，`git_archive` 会
-    每天提交但不 push。要异地，用户再往 `remotes` 里加 GitHub/Gitee/自建地址；
+    这里只做本地仓库，不假装有异地远端：`remotes` 为空，`git_archive` 会
+    每天在根目录提交但不 push。要异地，用户再往 `remotes` 里加 GitHub/Gitee/自建地址；
     没有第二块盘时不启用，避免把「同盘目录」说成备份。
     """
     if not targets:
         return None
     return {
-        "dir": str(Path(targets[0]) / "git-archive"),
+        "dir": str(Path(targets[0]) / "Hermes_RTC_Backup"),
         "branch": "main",
         "remotes": [],
     }
 
 
 def backup_config_for(workspace: Path, no_git: bool = False) -> dict[str, Any]:
-    """安装器默认写的备份配置。默认把本地多盘和本地 Git 镜像都打开。"""
+    """安装器默认写的备份配置。默认把本地多盘和本地 Git 主账本都打开。"""
     targets = backup_targets_for(workspace)
     cfg: dict[str, Any] = {
         "targets": targets,
         "cloud": None,  # 可选异地层：云盘挂载目录，填了才启用
         "nas": None,  # 可选异地层：NAS 挂载目录，填了才启用
         "keep": 30,
+        "zipEveryDays": 7,  # Git 每天记变更；完整 zip 默认每周一份冷备
     }
     git = None if no_git else default_git_config(targets)
     if git:
@@ -334,6 +335,9 @@ def ensure_backup_defaults(workspace: Path, dry_run: bool, no_git: bool = False)
     if "keep" not in data:
         data["keep"] = 30
         added.append("keep")
+    if "zipEveryDays" not in data:
+        data["zipEveryDays"] = 7
+        added.append("zipEveryDays")
     if not no_git and "git" not in data:
         git = default_git_config(data.get("targets") or [])
         if git:
@@ -651,8 +655,9 @@ def run(args: argparse.Namespace) -> int:
             except (OSError, ValueError):
                 pass
         tgts = cfg.get("targets") or []
+        every = cfg.get("zipEveryDays", 7)
         if tgts:
-            print(f"[install] 每日备份目标：{'、'.join(tgts)}（每个盘留最近 30 份）")
+            print(f"[install] 本地 zip 冷备目标：{'、'.join(tgts)}（每 {every} 天一份，每个盘留最近 30 份）")
         else:
             print(
                 "[install] 未找到第二块本地盘：本地 zip 暂不启用。"
@@ -660,11 +665,11 @@ def run(args: argparse.Namespace) -> int:
             )
         git_cfg = cfg.get("git")
         if isinstance(git_cfg, dict) and git_cfg.get("dir"):
-            print(f"[install] 默认 Git 镜像：{git_cfg['dir']}（本地提交，未配异地远端）")
+            print(f"[install] 默认 Git 主账本：{git_cfg['dir']}（根目录每日提交，未配异地远端）")
         elif no_git:
-            print("[install] 默认 Git 镜像：已按要求关闭（--no-git）")
+            print("[install] 默认 Git 主账本：已按要求关闭（--no-git）")
         else:
-            print("[install] 默认 Git 镜像：未启用（没有第二块盘或配置为 null）")
+            print("[install] 默认 Git 主账本：未启用（没有第二块盘或配置为 null）")
 
     ics_ready = enable_ics_default(workspace, scripts_dir, dry_run, no_ics)
     if ics_ready:

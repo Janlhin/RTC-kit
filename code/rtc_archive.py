@@ -1,7 +1,8 @@
-"""多盘本地备份与 git 归档。
+"""多盘本地备份与 git 主账本。
 
-备份：把档案压成 zip 写到其它本地盘，每盘保留若干份；归档：把档案按天提交进私人
-git 仓库并推送（GitHub / Gitee / 自建都行）。被 core 的 plan / main 调用。
+Git：把当前档案同步到仓库根目录，每天 commit 只记录真实变化，推送到私有远端。
+zip：默认每 7 天打一份完整冷备，防止 Git 仓库本身坏掉；手动 backup 随时可打。
+被 core 的 plan / main 调用。
 """
 
 from __future__ import annotations
@@ -35,6 +36,15 @@ BACKUP_MARK = "state/.backup-last.json"
 BACKUP_GLOB = "RTC-*.zip"
 
 BACKUP_KEEP = 30
+
+# zip 现在只是冷备：Git 每天记变更，zip 默认每 7 天打一份完整的“傻瓜恢复包”。
+# 0 表示不在每日 plan 里自动打 zip，只保留手动 `backup`。
+BACKUP_ZIP_EVERY_DAYS = 7
+
+# Git 主账本在仓库根目录维护这些路径；`archive/日期/` 是旧版历史，不再新增，
+# 也不在这里的清理范围内，避免切换布局时把旧快照删掉。
+GIT_MANAGED_FILES = ("AGENTS.md", "tasks.md")
+GIT_MANAGED_ROOTS = ("rules", "state", "calendar")
 
 BACKUP_FILES = (
     "rules/routines.json",
@@ -94,6 +104,58 @@ def backup_config() -> tuple[list[Path], int]:
         except (core.Validation, ValueError, TypeError, OSError):
             pass
     return targets, keep
+
+
+def zip_every_days() -> int:
+    """zip 冷备间隔天数；默认 7 天，0 表示只允许手动 backup。"""
+    cfg = core.WORKSPACE / BACKUP_CFG
+    if cfg.exists():
+        try:
+            data = core.load_json(cfg)
+            if isinstance(data, dict):
+                raw = data.get("zipEveryDays")
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                    return raw
+        except (core.Validation, ValueError, TypeError, OSError):
+            pass
+    return BACKUP_ZIP_EVERY_DAYS
+
+
+def _zip_day(path: Path) -> date | None:
+    """从 `RTC-YYYYMMDD.zip` 解析日期；不是这个格式就忽略。"""
+    raw = path.stem.removeprefix("RTC-")
+    if len(raw) != 8 or not raw.isdigit():
+        return None
+    try:
+        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:]))
+    except ValueError:
+        return None
+
+
+def zip_due(targets: list[Path], today: date, every_days: int) -> bool:
+    """今天要不要打 zip。
+
+    多盘必须同步：只要有一盘缺今天的包，就补一次；全都已有今天包才跳过。
+    都没有今天的包时，看最近一份有多老，到了间隔才打。
+    """
+    if not targets or every_days <= 0:
+        return False
+    stamp = today.strftime("%Y%m%d")
+    today_exists = [(target / f"RTC-{stamp}.zip").exists() for target in targets]
+    if any(today_exists):
+        return not all(today_exists)
+    latest: date | None = None
+    for target in targets:
+        try:
+            for path in target.glob(BACKUP_GLOB):
+                day = _zip_day(path)
+                if day is not None and (latest is None or day > latest):
+                    latest = day
+        except OSError:
+            continue
+    if latest is None:
+        return True
+    return (today - latest).days >= every_days
 
 
 def snapshot_tasks(keep: int | None = None) -> Path | None:
@@ -266,6 +328,7 @@ def record_mark(
     errors: list[str],
     *,
     git_remote: bool | None = None,
+    zip: str | None = None,
 ) -> None:
     """把「这次备份到底做了什么」落到 state/.backup-last.json。
 
@@ -273,23 +336,23 @@ def record_mark(
     status 还在报凌晨那次，等于告诉他"没跑过"。
     `git` 用 None 表示"这一趟没碰 git"，和"推了但失败"要分开。
     `git_remote` 用 False 表示"只提交到本地镜像，没配远端"；None 兼容老记录。
+    `zip` 记录本轮 zip 状态：written / skipped / none / failed；老记录没有这个键。
     """
     mark = core.WORKSPACE / BACKUP_MARK
+    payload: dict[str, Any] = {
+        "date": day,
+        "at": at.isoformat(timespec="seconds"),
+        "written": written,
+        "git": git,
+        "gitRemote": git_remote,
+        "errors": errors,
+    }
+    if zip is not None:
+        payload["zip"] = zip
     try:
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.write_text(
-            json.dumps(
-                {
-                    "date": day,
-                    "at": at.isoformat(timespec="seconds"),
-                    "written": written,
-                    "git": git,
-                    "gitRemote": git_remote,
-                    "errors": errors,
-                },
-                ensure_ascii=False,
-            )
-            + "\n",
+            json.dumps(payload, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
     except OSError:
@@ -297,15 +360,19 @@ def record_mark(
 
 
 def daily_backup(now: datetime) -> list[str]:
-    """每天跑一次（由 plan 调）：本地多盘 zip + git 私人仓库，两种都配了就都做。
+    """每天跑一次（由 plan 调）：Git 主账本每日提交，zip 按间隔做冷备。
 
-    成功静默，失败给一行话。
+    Git 负责“每天改了哪几行”，zip 负责“Git 坏了也能解开恢复”；zip 默认 7 天
+    一份，成功静默，失败给一行话。
     """
     today = now.date().isoformat()
     mark = core.WORKSPACE / BACKUP_MARK
     try:
-        if mark.exists() and (core.load_json(mark) or {}).get("date") == today:
-            return []
+        if mark.exists():
+            previous = core.load_json(mark) or {}
+            # 手动 backup 只记了 zip（git=None），不能因此吞掉当天的 Git 提交。
+            if previous.get("date") == today and previous.get("git") is not None:
+                return []
     except (core.Validation, ValueError, TypeError, OSError):
         pass
 
@@ -327,12 +394,25 @@ def daily_backup(now: datetime) -> list[str]:
     written: list[Path] = []
     existing: list[Path] = []
     errors: list[str] = []
-    if targets:
-        written, existing, errors = backup_now(targets, keep, today)
+
+    # Git 是主账本：先提交它，再决定要不要打冷备 zip。
     did_git = False
     if has_git:
         did_git, git_errors = git_archive(now)
         errors = list(errors) + [f"git: {e}" for e in git_errors]
+
+    zip_state = "none"
+    if targets:
+        every = zip_every_days()
+        if every <= 0:
+            zip_state = "none"
+        elif zip_due(targets, now.date(), every):
+            written, existing, zip_errors = backup_now(targets, keep, today)
+            errors = list(errors) + zip_errors
+            zip_state = "written" if (written or existing) else "failed"
+        else:
+            zip_state = "skipped"
+
     if has_remotes:
         try:
             remote_errors = remote_sync.sync_all(now)
@@ -347,6 +427,7 @@ def daily_backup(now: datetime) -> list[str]:
         did_git if has_git else None,
         errors,
         git_remote=bool(git_remotes) if has_git else None,
+        zip=zip_state,
     )
     if errors:
         return [f"⚠️ 备份部分失败：{'；'.join(errors[:3])}"]
@@ -373,15 +454,16 @@ def cmd_backup(args: argparse.Namespace) -> int:
     for e in errors:
         print(f"backup: {e}", file=sys.stderr)
     # 手动备份同样要记账：status 那一行读的就是这份记录
-    record_mark(today, datetime.now(), len(written) + len(existing), None, errors)
+    zip_state = "written" if (written or existing) else ("failed" if errors else "none")
+    record_mark(today, datetime.now(), len(written) + len(existing), None, errors, zip=zip_state)
     if not written and not existing:
         return 3
     return 0
 
 
 # ---------------------------------------------------------------- git 存档
-# 压缩包只防「盘坏」，不防「机器没了」。这条路把档案按天提交进一个私人 git 仓库，
-# 远端随便写：GitHub / Gitee / GitLab / 自建 / 本地裸库都行（URL 或路径原样交给 git）。
+# 压缩包只防「盘坏」，不防「机器没了」。这条路把当前档案放在仓库根目录，
+# 每天 commit 真实变化并推送到私有远端：GitHub / Gitee / GitLab / 自建 / 本地裸库都行。
 
 
 def git_archive_config() -> dict[str, Any]:
@@ -431,16 +513,55 @@ def git_remote_targets(g: dict[str, Any]) -> list[str]:
     return []
 
 
-def git_archive(now: datetime) -> tuple[bool, list[str]]:
-    """把今天的档案复制进本地镜像仓库；有远端才 push。
+def _git_managed(rel: str) -> bool:
+    """这个路径是否属于 Git 主账本管理的根。"""
+    if rel in GIT_MANAGED_FILES:
+        return True
+    return rel.split("/", 1)[0] in GIT_MANAGED_ROOTS
 
+
+def _sync_git_tree(repo: Path, members: list[tuple[Path, str]]) -> str | None:
+    """把当前档案同步到仓库根目录；返回错误行，成功返回 None。
+
+    只清理由自己管理的路径：`archive/日期/` 是旧版历史，不动用户别的文件。
+    """
+    desired = {rel for _, rel in members}
+    try:
+        for src, rel in members:
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+    except OSError as e:
+        return f"复制档案进 git 目录失败：{e}"
+
+    rc, out = _git(["ls-files", "-z"], repo)
+    if rc != 0:
+        return f"git ls-files 失败：{out}"
+    for rel in out.split("\0"):
+        if not rel or rel in desired or not _git_managed(rel):
+            continue
+        path = repo / rel
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            return f"清理旧档案 {rel} 失败：{e}"
+    return None
+
+
+def git_archive(now: datetime) -> tuple[bool, list[str]]:
+    """把当前档案同步到本地 Git 仓库的根目录；有远端才 push。
+
+    Git 是主账本：路径保持稳定（`rules/routines.json` 等），每天 commit 只记录
+    真正变化；旧版 `archive/日期/` 的完整快照保留在历史里，不再新增。
     返回 (有没有做事, 错误行)。没有配置 / 没有变化 都算「没做事」，静默。
     """
     g = git_archive_config()
     if not g:
         return False, []
 
-    repo = Path(g.get("dir") or (Path.home() / "RTC-archive"))
+    repo = Path(g.get("dir") or (Path.home() / "Hermes_RTC_Backup"))
     branch = str(g.get("branch") or "main")
     remotes = git_remote_targets(g)
 
@@ -460,18 +581,12 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
         _git(["branch", "-M", branch], repo)
 
     today = now.date().isoformat()
-    day_dir = repo / "archive" / today
     with archive_members() as members:
         if not members:
             return False, []
-
-        try:
-            for src, rel in members:
-                dst = day_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
-        except OSError as e:
-            return True, [f"复制档案进 git 目录失败：{e}"]
+        sync_error = _sync_git_tree(repo, members)
+        if sync_error:
+            return True, [sync_error]
 
     rc, out = _git(["add", "-A"], repo)
     if rc != 0:
@@ -482,7 +597,7 @@ def git_archive(now: datetime) -> tuple[bool, list[str]]:
     if not out.strip():
         return False, []  # 今天已经存过，且内容没变
 
-    rc, out = _git(["commit", "-m", f"archive {today}"], repo)
+    rc, out = _git(["commit", "-m", f"state {today}"], repo)
     if rc != 0:
         return True, [f"git commit 失败：{out}"]
 

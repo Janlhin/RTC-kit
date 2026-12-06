@@ -1,25 +1,27 @@
 # 远端私有仓库同步（GitHub / GitLab / HuggingFace）
 
-把档案再推一份到三家托管平台的**私有仓库**。它是在本地 zip 备份、`gitarchive`
-之后新增的第三层，只加一层，不替换前两层。
+把档案再推一份到三家托管平台的**私有仓库**。它是在本地周度 zip 冷备、Git 主账本
+`gitarchive` 之后新增的第三层；只加一层，不替换前两层。
 
 ## 与另外两层怎么分工
 
 | 层 | 防什么 | 落在哪 | 凭证 |
 |---|---|---|---|
-| `backup` | 一块盘坏掉 | 其他本地盘的 `RTC-*.zip` | 无 |
-| `gitarchive` | 机器没了 / 换电脑 | 任意 git 远端（URL 原样交给 git） | 系统 git 凭据 / SSH key |
+| `backup` | 一块盘坏掉 / Git 仓库本身坏掉 | 其他本地盘的 `RTC-*.zip`（默认每 7 天） | 无 |
+| `gitarchive` | 机器没了 / 换电脑 | 任意 git 远端（URL 原样交给 git），仓库根目录每天 commit | 系统 git 凭据 / SSH key |
 | `remote-sync`（本文） | 同上，但要三家托管统一记账 | GitHub / GitLab / HuggingFace 私有库 | 环境变量里的 token；本模块不写入配置/状态文件（不等于系统层面绝不留存） |
 
-三件事互不干扰：本地 zip 写失败不会挡住远端同步，某一家远端推失败也不会让本地 zip
-或 `gitarchive` 失败。每天 `rtc-plan` 跑一次：zip → gitarchive → 远端同步；成功静默，
+三件事互不干扰：本地 zip 写失败不会挡住远端同步，某一家远端推失败也不会让 Git 主账本
+或 `gitarchive` 失败。每天 `rtc-plan` 跑一次：Git 提交 → zip 到期才打 → 远端同步；成功静默，
 失败合并成备份那一行提示。
 
-归档内容与 zip 完全一样（`archive_members()`：白名单 `BACKUP_FILES` + `state/schedule/*.json`
-+ `calendar/**/*.ics` + `state/history.db` 的 SQLite 一致性快照 + 程序自己写的三类
-`state/backups/*`），推到仓库的 `<path>/<日期>/` 下，例如
-`archive/2026-12-03/rules/routines.json`。天数目录保证幂等——内容没变且没有未推送 commit 时
-不 commit、不 push；若上一次 push 失败，即使内容没变也会重试那笔未发送的 commit。
+`remote-sync` 自己的归档内容与 zip 完全一样（`archive_members()`：白名单 `BACKUP_FILES`
++ `state/schedule/*.json` + `calendar/**/*.ics` + `state/history.db` 的 SQLite 一致性快照
++ 程序自己写的三类 `state/backups/*`），推到仓库的 `<path>/<日期>/` 下，例如
+`archive/2026-12-03/rules/routines.json`。注意：这是 `remote-sync` 的历史快照布局；
+`gitarchive` 已改成根目录 live tree，两者不要混用。天数目录保证幂等——内容没变且没有
+未推送 commit 时不 commit、不 push；若上一次 push 失败，即使内容没变也会重试那笔未发送的
+commit。
 
 ## 配置
 
@@ -30,8 +32,8 @@
   "targets": ["D:\\RTC-Backup"],
   "keep": 30,
   "git": {
-    "dir": "C:\\Users\\<你>\\RTC-archive",
-    "remotes": ["git@github.com:<你>/rtc-archive.git"],
+    "dir": "D:\\RTC-Backup\\Hermes_RTC_Backup",
+    "remotes": ["origin", "huggingface"],
     "branch": "main"
   },
   "remotes": [

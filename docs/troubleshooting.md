@@ -284,20 +284,25 @@ hermes gateway restart   # 配置生效
 > 什么时候不该关：你需要它在对话里替你改 `tasks.md`、读 `AGENTS.md` 做摘要时。
 > 那时保留 `file`，靠 6.1 / 6.2 的印章和自愈兜底。
 
-## 7. 档案只有一份：多盘本地备份
+## 7. 档案只有一份：Git 主账本 + 周度 zip 冷备
 
 `state/schedule/<日期>.json` 是永久档案，但默认只存在**一块盘**上。那块盘坏了、系统重装了，
-一年后想查"那天几点出门"就什么都查不到。所以每天 `rtc-plan` 会顺手备份一次。
+一年后想查"那天几点出门"就什么都查不到。所以每天 `rtc-plan` 会顺手把当前档案同步进
+本地 Git 仓库；完整 zip 默认只每 7 天打一份，防止 Git 仓库本身坏掉。
 
 **存哪儿**：安装器会把除源盘以外的固定盘写成 `rules/backup.json` 的 `targets`（例如
-`D:\RTC-Backup`、`E:\RTC-Backup`），并在第一个目标盘里建本地 Git 镜像
-`git-archive/`。没有 `rules/backup.json` 时程序**不会自己扫盘**，也不会备份——`status`
+`D:\RTC-Backup`、`E:\RTC-Backup`），并在第一个目标盘里建本地 Git 仓库
+`Hermes_RTC_Backup/`。没有 `rules/backup.json` 时程序**不会自己扫盘**，也不会备份——`status`
 会显示「尚未备份」，手动 `backup` 会提示先用 `--to` 指定目录。
 
 ```
-D:\RTC-Backup\RTC-20261116.zip
+D:\RTC-Backup\RTC-20261116.zip       # 周度冷备（默认 7 天一份）
 E:\RTC-Backup\RTC-20261116.zip
-D:\RTC-Backup\git-archive\          # 默认本地 Git 镜像（按天提交）
+D:\RTC-Backup\Hermes_RTC_Backup\     # Git 主账本（根目录每天 commit）
+  rules/routines.json
+  state/alarms.json
+  calendar/2026.ics
+  archive/2026-11-16/                # 旧版日期快照，保留不删
 ```
 
 **里面装了什么**：`rules/routines.json`、`state/alarms.json`、`state/routine-seal.json`、
@@ -311,10 +316,11 @@ D:\RTC-Backup\git-archive\          # 默认本地 Git 镜像（按天提交）
 - `state/audit.jsonl`：只追加的审计流。
 - `state/events.json`：P1/P2 事件影子账本（存在才收）。
 
-> **默认开三层**：安装器默认写入本地多盘 `targets`、本地 Git 镜像 `git-archive/`，
-> 并执行一次 `calendar/*.ics` 迁移；`history.db` / `metrics.db` 在首次 `plan` / `due`
-> 时自动生成。没有第二块盘时本地 zip 与 Git 会跳过；Git 的**异地远端**仍要自己往
-> `git.remotes` 里加地址，默认只做本地提交，不冒充异地备份。
+> **默认开三层**：安装器默认写入本地多盘 `targets`、本地 Git 主账本
+> `Hermes_RTC_Backup/`（根目录每日 commit）、`zipEveryDays=7` 的冷备间隔，并执行一次
+> `calendar/*.ics` 迁移；`history.db` / `metrics.db` 在首次 `plan` / `due` 时自动生成。
+> 没有第二块盘时本地 zip 与 Git 会跳过；Git 的**异地远端**仍要自己往 `git.remotes`
+> 里加地址，默认只做本地提交，不冒充异地备份。
 
 > metrics 以前要手动跑 `rtc.py metrics sync`，现在 `plan` 每天顺手同步一次，
 > 所以「这周漏了几次」这类统计从第一天起就有数据。`.db` 是射频库，`.sql` 是它的文本版
@@ -336,14 +342,17 @@ D:\RTC-Backup\git-archive\          # 默认本地 Git 镜像（按天提交）
 | `state/backups/_model-made/` | 模型或人手动 `cp` 的东西统一隔离在这，永不归档 |
 | `state/archive/` | 一次性归档（如模型写的 issues 快照），不进每日备份 |
 
-**多久一次、留几份**：每天一次（同一天重复跑不会重写），每个盘留最近 30 份；单份大小随
-`history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
+**多久一次、留几份**：Git 每天提交一次（同一天重复跑只补真实变化）；完整 zip 默认每
+7 天一份，每个盘留最近 30 份。单份大小随 `history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
 
-**想改目标盘或保留天数**，写一份 `rules/backup.json`：
+**想改目标盘、保留天数或 zip 间隔**，写一份 `rules/backup.json`：
 
 ```json
-{"targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"], "keep": 30}
+{"targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"], "keep": 30, "zipEveryDays": 7}
 ```
+
+`zipEveryDays` 设成 `0` 表示不要自动 zip，只保留手动 `backup`；设成 `1` 就退回每天一份。
+Git 每天的 commit 不受这个值影响。
 
 ### 7.1 手动跑一次 / 看看到底备了没
 
@@ -369,7 +378,8 @@ python code/rtc.py --workspace <工作区> status
 
 ### 7.2 丢了盘怎么恢复
 
-翻出最近一份 zip，解开，把里面的目录按原样盖回工作区即可：
+平时优先从 Git 仓库恢复（见 §8.4）：根目录就是最新快照，`git log` 还能回到过去。
+只有 Git 仓库本身也坏了，才翻 zip 冷备。解开后把里面的目录按原样盖回工作区即可：
 
 ```powershell
 Expand-Archive -LiteralPath "D:\RTC-Backup\RTC-20261116.zip" -DestinationPath "C:\Temp\rtc-restore"
@@ -388,9 +398,9 @@ Copy-Item -Force "C:\Temp\rtc-restore\rules\routines.json" "C:\Users\<你>\RTC\r
 
 ## 8. 第二种备份：把档案提交进私人 git 仓库
 
-zip 只防「盘坏」，不防「机器没了 / 换电脑」。想再稳一层，就把档案按天提交进一个**私人**仓库。
-远端随便写——GitHub、Gitee、GitLab、自建 Gitea、局域网裸库、甚至 U 盘上的 `git init --bare`，
-用的都是同一条命令。
+zip 只防「盘坏」，不防「机器没了 / 换电脑」。Git 主账本把当前档案放在仓库**根目录**，
+每天 commit 只记录真实变化；远端随便写——GitHub、Gitee、GitLab、自建 Gitea、局域网裸库、
+甚至 U 盘上的 `git init --bare`，用的都是同一条命令。
 
 ### 8.1 配一次
 
@@ -400,16 +410,19 @@ zip 只防「盘坏」，不防「机器没了 / 换电脑」。想再稳一层�
 {
   "targets": ["D:\\RTC-Backup", "E:\\RTC-Backup"],
   "keep": 30,
+  "zipEveryDays": 7,
   "git": {
-    "dir": "C:\\Users\\<你>\\RTC-archive",
-    "remotes": ["git@github.com:<你>/rtc-archive.git"],
+    "dir": "D:\\RTC-Backup\\Hermes_RTC_Backup",
+    "remotes": ["origin", "huggingface"],
     "branch": "main"
   }
 }
 ```
 
-`dir` 是本地镜像仓库（每天往 `archive/<日期>/` 里放一份档案，提交后推送）。
-`remotes` 可以写多个，一次推多处。
+`dir` 是本地仓库（根目录放 `rules/`、`state/`、`calendar/`、`AGENTS.md`、`tasks.md`，
+每天 commit；`archive/<日期>/` 只保留旧版历史，不再新增）。
+`remotes` 可以写多个，一次推多处；写远端名字（如 `origin`）就用仓库里已配好的 URL，
+也可以直接写 URL。
 
 里面除了 `rules/`、`state/schedule/`，还包括 `state/metrics.db` 和它的文本导出
 `state/metrics.sql`——**你要的「SQL 与 DB 日志」就在这两份里**：`.db` 可以直接
@@ -439,16 +452,20 @@ python code/rtc.py --workspace <工作区> gitarchive --remote "git@gitee.com:<�
 成功会说「已提交并推送」；内容没变化会说「内容没变化，跳过」；推不上去会返回**退出码 3**
 并说明原因——**不会假装成功**。
 
-每天 `rtc-plan` 会自己跑一次（和 zip 同一处，同一天只跑一次），平时完全静默。
+每天 `rtc-plan` 会自己跑一次 Git 提交（和 zip 挂在同一处）；zip 只在 `zipEveryDays`
+到期时打，平时完全静默。同一天重复跑只补真实变化，不会重复 commit。
 
 ### 8.4 从仓库里恢复
 
 ```bash
 git clone <仓库地址> C:\Temp\rtc-restore
-# archive/2026-11-16/ 就是一个完整的当天快照
+cd C:\Temp\rtc-restore
+git log --oneline
 ```
 
-挑需要的日期，把 `rules/routines.json` 和 `state/` 盖回工作区即可。
+根目录的 `rules/`、`state/`、`calendar/` 就是当前完整快照；要回到某一天，就
+`git checkout <commit>`，再把这几项盖回工作区。旧仓库里的 `archive/2026-11-16/`
+仍可当历史快照使用，但新提交不再写这种日期目录。
 
 > 隐私提醒：这个仓库里会有你的作息、提醒文案、确认原文（`alarms.json` 的 `ackText`）。
 > **务必用私有库**；公开库等于把这些发到互联网上。
