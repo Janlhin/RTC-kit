@@ -345,10 +345,16 @@ PRODID = "-//Rules_Todo_Cron//CN"
 # Event status 枚举 → VEVENT STATUS（RFC 5545 §3.8.1.11 只认 TENTATIVE /
 # CONFIRMED / CANCELLED；COMPLETED 是 VTODO 语义，日历客户端对 VEVENT 多宽容，
 # 这里仅 done 映射 COMPLETED，其余终态留在 X-RTC-STATUS 保住原枚举）。
+# Event status 枚举 → VEVENT STATUS。RFC 5545 §3.8.1.11 只认 TENTATIVE /
+# CONFIRMED / CANCELLED；COMPLETED 是 VTODO 语义，写进 VEVENT 属非法值，
+# 严格客户端会当陌生值忽略甚至拒绝整个事件（issue #160）。
+# 所以 `done` 也映射 CONFIRMED，原枚举继续留在 X-RTC-STATUS——导入侧本来就
+# 优先读 X-RTC-STATUS，往返不丢（见 _parse_vevent）。
 _STATUS_TO_ICS: dict[str, str] = {
-    "done": "COMPLETED",
+    "done": "CONFIRMED",
     "cancelled": "CANCELLED",
 }
+# 读旧的导出文件仍然认 COMPLETED：老文件里已经写成这样，不能一读就丢状态。
 _ICS_TO_STATUS: dict[str, str] = {
     "CONFIRMED": "scheduled",
     "CANCELLED": "cancelled",
