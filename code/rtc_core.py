@@ -855,10 +855,13 @@ def emit_alert_once(key: str, line: str, now: datetime) -> bool:
     return True
 
 
-# ---------------------------------------------------------------- 取消意图旁路（#83）
+# ---------------------------------------------------------------- 意图旁路（#83）
 
-# 账本终态：落到这些状态的窗口不会再响，对应的取消意图视为已落地。
+# 账本终态：落到这些状态的窗口不会再响，对应意图视为已落地。
 INTENT_FINAL_STATES = frozenset({"acked", "delivered", "cancelled", "missed", "skipped"})
+
+# 意图种类：``cancel`` = 用户要求取消；``ack`` = 用户回复「知道了」要求确认完成。
+INTENT_KINDS = ("cancel", "ack")
 
 
 def intents_path() -> Path:
@@ -879,18 +882,19 @@ def _read_intents_raw() -> dict[str, list[dict[str, Any]]]:
     return {"intents": []}
 
 
-def load_cancel_intents(today: str) -> list[dict[str, Any]]:
-    """读今天仍有效的取消意图；跨日条目按 TTL 丢弃（意图当天有效，不永久压制窗口）。"""
+def load_intents(today: str, kinds: tuple[str, ...] = INTENT_KINDS) -> list[dict[str, Any]]:
+    """读今天仍有效的指定种类意图；跨日条目按 TTL 丢弃（意图当天有效，不永久压制窗口）。"""
     out: list[dict[str, Any]] = []
     for item in _read_intents_raw()["intents"]:
         if str(item.get("date")) != today:
             continue
-        if str(item.get("kind", "cancel")) != "cancel":
+        kind = str(item.get("kind", "cancel"))
+        if kind not in kinds:
             continue
         window = item.get("window")
         if not isinstance(window, str) or not window.strip():
             continue
-        out.append(dict(item, window=window.strip()))
+        out.append(dict(item, window=window.strip(), kind=kind))
     return out
 
 
@@ -906,27 +910,42 @@ def _intents_serial_lock() -> Iterator[None]:
         yield
 
 
-def register_cancel_intent(window: str, day_iso: str, now: datetime) -> None:
-    """cancel 第一件事：先把「用户要求取消」落账，账本 / 时刻表后续成败都不抹掉。
+def _register_intent(kind: str, window: str, day_iso: str, now: datetime) -> None:
+    """把一条用户意图落账，账本 / 时刻表后续成败都不抹掉。
 
-    幂等键 = ``(window, date)``：同日重复 cancel 只留一条；跨日同窗口另记一条。
-    跨日旧条目留在文件里只作痕迹，读取侧按当天 TTL 过滤，不参与核对。
-    写失败只报 stderr，不阻断 cancel 本身（与心跳同一口径）。
+    幂等键 = ``(window, date, kind)``：同日同种类重复请求只留一条；跨日同窗口
+    另记一条。跨日旧条目留在文件里只作痕迹，读取侧按当天 TTL 过滤，不参与核对。
+    写失败只报 stderr，不阻断原命令本身（与心跳同一口径）。
     """
     try:
         with _intents_serial_lock():
             entries = [dict(item) for item in _read_intents_raw()["intents"]]
-            if not any(str(i.get("window")) == window and str(i.get("date")) == day_iso for i in entries):
+            if not any(
+                str(i.get("window")) == window
+                and str(i.get("date")) == day_iso
+                and str(i.get("kind", "cancel")) == kind
+                for i in entries
+            ):
                 entries.append(
-                    {"window": window, "date": day_iso, "kind": "cancel", "requestedAt": now.isoformat()}
+                    {"window": window, "date": day_iso, "kind": kind, "requestedAt": now.isoformat()}
                 )
             atomic_write(intents_path(), {"date": day_iso, "intents": entries}, expected_rev=None)
     except (OSError, Conflict) as e:
-        print(f"intent: 取消意图登记失败 {e}", file=sys.stderr)
+        print(f"intent: {kind} 意图登记失败 {e}", file=sys.stderr)
 
 
-def clear_cancel_intent(window: str, day_iso: str) -> None:
-    """账本真正落地取消后删掉对应意图；文件缺失 / 损坏都按无事处理。"""
+def register_cancel_intent(window: str, day_iso: str, now: datetime) -> None:
+    """cancel 第一件事：先把「用户要求取消」落账（#83）。"""
+    _register_intent("cancel", window, day_iso, now)
+
+
+def register_ack_intent(window: str, day_iso: str, now: datetime) -> None:
+    """ack 命中候选窗口后先落一条「用户已确认」意图；写盘失败则留痕待核对（#83）。"""
+    _register_intent("ack", window, day_iso, now)
+
+
+def _clear_intent(kind: str, window: str, day_iso: str) -> None:
+    """账本真正落地对应操作后删掉意图；文件缺失 / 损坏都按无事处理。"""
     try:
         with _intents_serial_lock():
             raw = _read_intents_raw()
@@ -935,7 +954,11 @@ def clear_cancel_intent(window: str, day_iso: str) -> None:
             entries = [
                 dict(item)
                 for item in raw["intents"]
-                if not (str(item.get("window")) == window and str(item.get("date")) == day_iso)
+                if not (
+                    str(item.get("window")) == window
+                    and str(item.get("date")) == day_iso
+                    and str(item.get("kind", "cancel")) == kind
+                )
             ]
             if len(entries) == len(raw["intents"]):
                 return
@@ -944,15 +967,27 @@ def clear_cancel_intent(window: str, day_iso: str) -> None:
         print(f"intent: 意图清理失败 {e}", file=sys.stderr)
 
 
-def pending_cancel_intents(state: dict[str, Any] | None, today: str) -> list[dict[str, Any]]:
-    """未落地的取消意图：意图是今天的，但账本对应窗口还在进行态（或压根没进账本）。
+def clear_cancel_intent(window: str, day_iso: str) -> None:
+    """账本落地取消后删掉对应取消意图。"""
+    _clear_intent("cancel", window, day_iso)
 
-    窗口不在账本里也算未落地——cancel 当时就没写进去（#83 现场：坏 shim 退出 127，
+
+def clear_ack_intent(window: str, day_iso: str) -> None:
+    """账本落地确认（含 snooze 成功平移）后删掉对应确认意图。"""
+    _clear_intent("ack", window, day_iso)
+
+
+def pending_intents(
+    state: dict[str, Any] | None, today: str, kinds: tuple[str, ...] = INTENT_KINDS
+) -> list[dict[str, Any]]:
+    """未落地的意图：意图是今天的，但账本对应窗口还在进行态（或压根没进账本）。
+
+    窗口不在账本里也算未落地——命令当时就没写进去（#83 现场：坏 shim 退出 127，
     账本全程 pending/missed）。终态窗口不再响，对应意图不再列入。
     """
     ledger = {w.get("id"): w for w in (state or {}).get("windows", [])}
     pending: list[dict[str, Any]] = []
-    for item in load_cancel_intents(today):
+    for item in load_intents(today, kinds):
         w = ledger.get(item["window"])
         if w is None or w.get("state") not in INTENT_FINAL_STATES:
             pending.append(item)
@@ -2580,7 +2615,7 @@ def _due_eval(
                 )
 
     # 意图 vs 账本：意图在、账本仍进行态 → 这一窗不响，攒一条节流告警（#83）。
-    stuck_ids = {it["window"] for it in pending_cancel_intents(state, today)}
+    stuck = {it["window"]: it for it in pending_intents(state, today)}
 
     rev = int(state["rev"])
     changed = False
@@ -2689,13 +2724,16 @@ def _due_eval(
             missed_changes.append((w["id"], prior))
             changed = True
             continue
-        if w["id"] in stuck_ids:
-            # 取消意图没落地：这一窗本次不响；告警攒着，状态写定论后再投递，
-            # 走 #78 的 guard.json 节流，同一窗口当天只报一次。
+        if w["id"] in stuck:
+            # 意图没落地：这一窗本次不响；告警攒着，状态写定论后再投递，
+            # 走 #78 的 guard.json 节流，同一窗口同一种意图当天只报一次。
+            stuck_item = stuck[w["id"]]
+            kind = str(stuck_item.get("kind", "cancel"))
+            verb = "确认" if kind == "ack" else "取消"
             pending.append(
                 (
-                    "cancel-stuck:" + w["id"],
-                    f"⚠️ {w['id']} 的取消没生效，需人工确认：已登记取消意图，账本仍是 {w['state']}",
+                    f"intent-stuck:{kind}:{w['id']}",
+                    f"⚠️ {w['id']} 的{verb}没生效，需人工确认：已登记{verb}意图，账本仍是 {w['state']}",
                 )
             )
             continue
@@ -2953,12 +2991,20 @@ def cmd_ack(args: argparse.Namespace) -> int:
         hit["ackSource"] = args.source
     if args.event_id:
         hit["ackEventId"] = args.event_id
+    # 意图先行：所有校验通过后、写盘前先把确认请求落账；写盘成败都不抹掉（#83）。
+    # 以账本日期为准：外部回调 --date 已在上面校验过与 planDate 一致。
+    intent_day = str(state["planDate"])
+    register_ack_intent(hit["id"], intent_day, now)
     state["rev"] = rev + 1
     try:
         atomic_write(STATE, state, expected_rev=rev)
     except Conflict as e:
         print(f"ack: 写入冲突（{e}）", file=sys.stderr)
         return 2
+
+    # 账本已真正落地（确认完成 / snooze 成功平移）→ 意图落地，删掉记录；
+    # 冲突回 2 时意图保留，留给 due 核对告警（#83）。
+    clear_ack_intent(hit["id"], intent_day)
 
     if snooze_min is not None:
         note = f"+{snooze_min} 分钟"

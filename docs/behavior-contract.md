@@ -217,15 +217,15 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 
 ## 5d. 意图 vs 账本核对（issue #83）
 
-#78 补的是「账本 vs 计划」对账；本节补另一半：**用户已经说要取消，但账本没落地**。
+#78 补的是「账本 vs 计划」对账；本节补另一半：**用户已经说要取消 / 确认，但账本没落地**。旁路文件 `state/intents.json` 的结构、幂等键、TTL 语义与人工确认路径见 [intent-ledger.md](intent-ledger.md)。
 
-- **意图先行**：`cancel --window X` 在改动账本 / 时刻表**之前**，先往 `state/intents.json` 落一条取消意图；后续写入成败都不抹掉这条记录。
-- **幂等**：幂等键 = `(window_id, 日期)`；同一天重复 `cancel` 只记一条，跨日同窗口可另记一条。
+- **意图先行**：`cancel --window X` 在改动账本 / 时刻表**之前**先落一条 `cancel` 意图；`ack` 命中候选窗口、所有校验通过后、写盘前先落一条 `ack` 意图；后续写入成败都不抹掉这条记录。
+- **幂等**：幂等键 = `(window_id, 日期, kind)`；同一天重复同一种请求只记一条，跨日同窗口可另记一条。
 - **TTL 当天有效**：意图带 `requestedAt`，只在登记当天生效；次日自动失效，**不许永久压制**窗口——用户改主意后窗口要能重新正常响。
-- **成功即清**：账本被真正置 `cancelled`（或窗口已是终态）后，删掉对应意图。
-- **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警「取消没生效，需人工确认」；告警复用 #78 的 `guard.json` 节流，同一窗口同一天只投一次。
-- **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`。
-- **边界**：`ack` 侧同款核对（用户说「好了」但 ack 没落地）属 #17 P2，不在本契约范围。
+- **成功即清**：账本被真正落到终态（cancel 置 `cancelled`；ack 置 `acked`，或 snooze 成功平移）后，删掉对应意图。
+- **due 核对**：某窗口存在未落地意图（意图在、账本仍 `pending` / `ringing`）→ 这次 `due` **不响**（rc=0、零响应正文），攒一条告警（cancel 为「取消没生效，需人工确认」，ack 为「确认没生效，需人工确认」）；告警复用 #78 的 `guard.json` 节流，同一窗口同一种意图同一天只投一次。
+- **status**：列出未落地意图（「未落地的意图：N」并点名 window id）；`--json` 字段 `pending_intent_ids`（window id 列表；种类区分走文本行，不新增 JSON 字段以保持 status 输出逐字节兼容）。
+- **边界**：本旁路只做系统侧兜底；不涉及 #17 的模型侧整改，也不读 #25 的心跳字段。
 
 ### 5e. 取消撤销契约（FR-3.4，`cancel --undo`）
 
@@ -400,7 +400,7 @@ python rtc.py --workspace <dir> ack --window <id> --snooze 30 [--text "<原话>"
 | 往返七字段过契约；`rev` 重入 +1、JSON 往返守恒、负 `rev` 被拒 | `TestEventSchema.test_roundtrip_fields_validate`、`TestWindowProjection.test_rev_increments_on_reupsert_and_survives_round_trip`、`TestEventSchema.test_rejects_negative_rev` |
 | 迁移前后五条旧命令逐字节一致 | `TestGoldenRegression.test_five_commands_byte_identical_after_migration` |
 | tick 热路径不 import 事件栈 | `TestHotPathImportGuard` |
-| 未落地取消意图 → due 不响 + 节流告警 + status 点名 | `TestIntentGuard` |
+| 未落地 cancel / ack 意图 → due 不响 + 节流告警 + status 点名 | `TestIntentGuard` |
 | L2 P6 区间（日 / 年 / 区间）与跨年两侧归属 | `test_query_p6.py` 的 `TestListScopes` |
 | L2 P6 周期事件按 occurrence 实例展开、`ocid` 与跨年实例；条数预算超限退出 4 | `TestOccurrenceExpansion` |
 | L2 P6 筛选 `--q` / `--kind` / `--owner` 与 AND 组合 | `TestListFilters` |
@@ -481,7 +481,7 @@ P3 下半段把影子事件账本里 `kind=recurring` 的事件实例化进当�
 - Rules Engine 框架、进程内 Scheduler、宿主侧故障注入、BDD 运行框架
 - 断网 / 网关崩溃 / Agent 超时类测试：宿主侧，脚本观测不到，写进来就是永远红的测试
 - 自建重试队列：`due` 的下一个 tick 就是重试；真正的失败（投递层）由 `delivery` 记录，不静默重发
-- `ack` 侧的「意图 vs 账本」核对：用户回复「好了」但 ack 没落地（窗口继续 pending）的兜底，属 #17 P2，不在本契约范围；本契约只覆盖 `cancel` 一侧
+- 意图旁路（`state/intents.json`）只做系统侧兜底登记与核对；#17 的模型侧整改、#25 的心跳字段都不在本节范围
 
 ### 早报的模型调用是唯一的例外（issue #60 方案 B）
 

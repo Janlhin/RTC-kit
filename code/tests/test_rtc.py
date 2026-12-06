@@ -6569,7 +6569,7 @@ class TestIntentGuard(RtcCase):
         """TTL：昨天的意图今天自动失效，窗口照常响（时间注入，不 sleep）。"""
         self.cli("plan", now="2026-11-13T06:00:00+08:00")
         self._register("tea", "2026-11-12", "2026-11-12T08:00:00+08:00")
-        self.assertEqual(rtc.load_cancel_intents("2026-11-13"), [], "读侧按当天 TTL 过滤")
+        self.assertEqual(rtc.load_intents("2026-11-13", ("cancel",)), [], "读侧按当天 TTL 过滤")
         rc, out, _ = self.cli("due", now="2026-11-13T15:00:00+08:00")
         self.assertEqual(rc, 0)
         self.assertIn("喝茶", out, "跨日意图已失效，窗口照常响")
@@ -6585,7 +6585,7 @@ class TestIntentGuard(RtcCase):
         (self.ws / "state" / "alarms.json").write_text(
             json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        self.assertEqual(rtc.pending_cancel_intents(self.state(), "2026-11-13"), [])
+        self.assertEqual(rtc.pending_intents(self.state(), "2026-11-13", ("cancel",)), [])
 
     def test_load_intents_filters_kind_and_window(self):
         (self.ws / "state" / "intents.json").write_text(
@@ -6601,7 +6601,7 @@ class TestIntentGuard(RtcCase):
             ),
             encoding="utf-8",
         )
-        self.assertEqual([i["window"] for i in rtc.load_cancel_intents("2026-11-13")], ["tea"])
+        self.assertEqual([i["window"] for i in rtc.load_intents("2026-11-13", ("cancel",))], ["tea"])
 
     def test_load_intents_rejects_non_string_window(self):
         (self.ws / "state" / "intents.json").write_text(
@@ -6617,9 +6617,9 @@ class TestIntentGuard(RtcCase):
             ),
             encoding="utf-8",
         )
-        self.assertEqual([i["window"] for i in rtc.load_cancel_intents("2026-11-13")], ["tea"])
+        self.assertEqual([i["window"] for i in rtc.load_intents("2026-11-13", ("cancel",))], ["tea"])
         self.assertEqual(
-            [i["window"] for i in rtc.pending_cancel_intents({"windows": []}, "2026-11-13")],
+            [i["window"] for i in rtc.pending_intents({"windows": []}, "2026-11-13", ("cancel",))],
             ["tea"],
             "坏 window 类型被丢弃，合法条目仍参与核对",
         )
@@ -6665,7 +6665,7 @@ rtc.register_cancel_intent(
 
     def test_pending_intent_window_missing_from_ledger(self):
         self._register("ghost", "2026-11-13", "2026-11-13T08:00:00+08:00")
-        stuck = rtc.pending_cancel_intents({"windows": []}, "2026-11-13")
+        stuck = rtc.pending_intents({"windows": []}, "2026-11-13", ("cancel",))
         self.assertEqual([i["window"] for i in stuck], ["ghost"], "账本里没这个窗口也算未落地")
 
     def test_clear_intent_noop_when_empty_or_no_match(self):
@@ -6758,6 +6758,133 @@ rtc.register_cancel_intent(
         rc, _, _ = self.cli("cancel", "--window", "tea", now="2026-11-13T08:00:00+08:00")
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.intents()["intents"]), 1, "未落地的 cancel 必须留痕")
+
+    # ---- ack 侧意图（#83）----
+
+    def _register_ack(self, window: str, day: str, at: str) -> None:
+        rtc.register_ack_intent(window, day, datetime.fromisoformat(at))
+
+    def test_register_ack_intent_idempotent_same_day(self):
+        self._register_ack("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        first = self.intents()["intents"][0]["requestedAt"]
+        self._register_ack("tea", "2026-11-13", "2026-11-13T08:05:00+08:00")
+        entries = self.intents()["intents"]
+        self.assertEqual(len(entries), 1, "同日重复 ack 登记只留一条")
+        self.assertEqual(entries[0]["kind"], "ack")
+        self.assertEqual(entries[0]["requestedAt"], first, "重复登记不刷新请求时间")
+
+    def test_ack_success_clears_intent(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "tea", "--text", "好了", now="2026-11-13T15:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.intents()["intents"], [], "账本落地确认后意图应清掉")
+
+    def test_ack_snooze_success_clears_intent(self):
+        """snooze 是主动推迟、pending 为设计内状态：成功平移后不留卡住的确认意图。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        rc, _, err = self.cli("ack", "--window", "tea", "--snooze", "30", now="2026-11-13T15:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.intents()["intents"], [], "snooze 成功平移后意图清掉")
+
+    def test_ack_conflict_keeps_intent(self):
+        """ack 写冲突（rc=2）时确认意图必须保留——这是 #83 要留下的证据。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        orig = rtc.atomic_write
+
+        def conflict_write(path, data, expected_rev=None, expected_digest=None):
+            if path == rtc.STATE:
+                raise rtc.Conflict("injected: state changed concurrently")
+            return orig(path, data, expected_rev, expected_digest)
+
+        rtc.atomic_write = conflict_write
+        self.addCleanup(lambda: setattr(rtc, "atomic_write", orig))
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rtc.cmd_ack(
+                argparse.Namespace(
+                    window="tea",
+                    text="好了",
+                    now="2026-11-13T15:00:00+08:00",
+                    date=None,
+                    source=None,
+                    event_id=None,
+                    snooze=None,
+                )
+            )
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "", "ack 的 stdout 必须为空")
+        entries = self.intents()["intents"]
+        self.assertEqual(len(entries), 1, "冲突回滚时确认意图不能丢")
+        self.assertEqual(entries[0]["kind"], "ack")
+
+    def test_ack_no_match_leaves_no_intent(self):
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        rc, _, _ = self.cli("ack", "--window", "ghost", now="2026-11-13T15:00:00+08:00")
+        self.assertEqual(rc, 4)
+        self.assertFalse((self.ws / "state" / "intents.json").exists(), "无匹配窗口不落意图")
+
+    def test_due_skips_window_with_unlanded_ack_intent(self):
+        """未落地确认意图 → due 不响（rc=0、零提醒正文），只投一条人工确认告警。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self._register_ack("tea", "2026-11-13", "2026-11-13T15:00:00+08:00")
+        rc, out, _ = self.cli("due", now="2026-11-13T15:00:00+08:00")
+        self.assertEqual(rc, 0)
+        body = "\n".join(x for x in out.splitlines() if not x.startswith("⚠️"))
+        self.assertEqual(body.strip(), "", "未落地确认意图的窗口本次不响（零提醒正文）")
+        self.assertIn("确认没生效", out, "必须投一条人工确认告警")
+        w = self.window("tea")
+        self.assertEqual(w["state"], "pending", "核对不改账本")
+        self.assertEqual(int(w["fireCount"]), 0, "被跳过的窗口不递增 fireCount")
+
+    def test_ack_stuck_alert_throttled_same_day(self):
+        """节流：同一 ack 意图连续多次 due，告警只出现一次。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self._register_ack("tea", "2026-11-13", "2026-11-13T15:00:00+08:00")
+        alerts: list[str] = []
+        for tick in ("15:00", "15:05", "15:10"):
+            rc, out, _ = self.cli("due", now=f"2026-11-13T{tick}:00+08:00")
+            self.assertEqual(rc, 0)
+            alerts += [line for line in out.splitlines() if "确认没生效" in line]
+        self.assertEqual(len(alerts), 1, "同一窗口同一种意图当天告警只投一次")
+
+    def test_stale_ack_intent_does_not_suppress_next_day(self):
+        """TTL：昨天的 ack 意图今天自动失效，窗口照常响。"""
+        self.cli("plan", now="2026-11-13T06:00:00+08:00")
+        self._register_ack("tea", "2026-11-12", "2026-11-12T15:00:00+08:00")
+        self.assertEqual(rtc.load_intents("2026-11-13", ("ack",)), [], "读侧按当天 TTL 过滤")
+        rc, out, _ = self.cli("due", now="2026-11-13T15:00:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("喝茶", out, "跨日意图已失效，窗口照常响")
+
+    def test_status_lists_unlanded_ack_intent(self):
+        self.cli("plan")
+        state = self.state()
+        state["windows"][0]["state"] = "pending"
+        (self.ws / "state" / "alarms.json").write_text(json.dumps(state), encoding="utf-8")
+        today = self.state()["planDate"]
+        self._register_ack("tea", today, f"{today}T08:00:00+08:00")
+        rc, out, _ = self.cli("status")
+        self.assertEqual(rc, 0)
+        self.assertIn("未落地的意图：1", out)
+        self.assertIn("tea", out)
+        data = json.loads(self.cli("status", "--json")[1])
+        self.assertEqual(data["pending_intent_ids"], ["tea"])
+
+    def test_pending_intents_separate_kinds(self):
+        """cancel 与 ack 意图各自独立；通用查询两类都收，旧 cancel 查询只收 cancel。"""
+        self._register("tea", "2026-11-13", "2026-11-13T08:00:00+08:00")
+        self._register_ack("milk", "2026-11-13", "2026-11-13T08:01:00+08:00")
+        state = {"windows": []}
+        all_pending = rtc.pending_intents(state, "2026-11-13")
+        self.assertEqual(sorted(i["window"] for i in all_pending), ["milk", "tea"])
+        self.assertEqual(
+            [i["window"] for i in rtc.pending_intents(state, "2026-11-13", ("cancel",))], ["tea"]
+        )
+
+    def test_pending_intents_tolerates_corrupt_file(self):
+        (self.ws / "state" / "intents.json").write_text("{坏 json", encoding="utf-8")
+        self.assertEqual(rtc.pending_intents({"windows": []}, "2026-11-13"), [])
 
 
 class TestPreRemind(RtcCase):

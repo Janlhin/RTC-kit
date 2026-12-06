@@ -607,7 +607,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         expected = core.expected_today_ids(routine, now)
         if expected is not None:
             missing = sorted(expected - {w.get("id") for w in state.get("windows", [])})
-    stuck = core.pending_cancel_intents(state, now.date().isoformat())
+    stuck = core.pending_intents(state, now.date().isoformat())
     stuck_ids = [it["window"] for it in stuck]
     if args.json:
         print(
@@ -636,7 +636,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     if missing:
         print(f"  ⚠ 时刻表有 {'、'.join(missing)} 但账本里没有——这些提醒今天不会响")
     if stuck_ids:
-        print(f"  ⚠ 未落地的意图：{len(stuck_ids)}（{'、'.join(stuck_ids)}）——取消没生效，需人工确认")
+        kinds = {str(it.get("kind", "cancel")) for it in stuck}
+        verb = "取消" if kinds == {"cancel"} else ("确认" if kinds == {"ack"} else "取消/确认")
+        print(f"  ⚠ 未落地的意图：{len(stuck_ids)}（{'、'.join(stuck_ids)}）——{verb}没生效，需人工确认")
     if paused:
         print(f"  ⏸ 已暂停至 {paused['until']}（期间不会响；恢复用 resume）")
     if timetable["recurring"] == 0:
