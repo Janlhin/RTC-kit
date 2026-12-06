@@ -131,6 +131,22 @@ try {
 
     $steps = @(
         @{ name = 'install'; cmd = { & $py (Join-Path $root 'install.py') --workspace $ws --harness-scripts-dir (Join-Path $tmp 'scripts') --harness-skills-dir (Join-Path $tmp 'skills') } }
+        @{ name = 'isolate-backup'; cmd = {
+                # install 会按真实固定盘生成 targets；文档冒烟必须清空，绝不能碰宿主机 D:/E:。
+                $cfg = Join-Path $ws 'rules\backup.json'
+                if (Test-Path -LiteralPath $cfg) {
+                    $data = Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json
+                    $data.targets = @()
+                    $data.cloud = $null
+                    $data.nas = $null
+                    if ($data.PSObject.Properties.Name -contains 'git') {
+                        $data.PSObject.Properties.Remove('git')
+                    }
+                    $data | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $cfg -Encoding utf8
+                }
+                $global:LASTEXITCODE = 0
+            }
+        }
         @{ name = 'plan'; cmd = { & $py $rtc --workspace $ws plan --now '2026-11-17T06:00:00+08:00' } }
         @{ name = 'due'; cmd = { & $py $rtc --workspace $ws due --now '2026-11-17T08:10:00+08:00' } }
         @{ name = 'ack'; cmd = { & $py $rtc --workspace $ws ack --text '起了' --now '2026-11-17T08:11:00+08:00' } }
