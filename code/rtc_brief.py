@@ -503,16 +503,27 @@ def _backup_line(backup: dict[str, Any] | None) -> str:
     written = backup.get("written", 0)
     g = backup.get("git")
     if g is True:
-        # 老记录没有 gitRemote：按旧语义当已推送；新记录明确 False 才是本地镜像。
+        # 老记录没有 gitRemote：按旧语义当已推送；新记录明确 False 才是只本地提交。
         git = "git 已推送" if backup.get("gitRemote") is not False else "git 已提交"
     elif g is False:
-        git = "git 未推送"
+        git = "git 无变化"
     else:
         git = "git 未跑（这次只做本地）"
+    # 新记录有 zip 状态：skipped 表示今天只做了 Git，冷备还没到期。
+    # 老记录没有这个键，保持原来的“本地 N 处”文案不变。
+    zip_state = backup.get("zip")
+    if zip_state == "skipped":
+        head = f"{git} · zip 未到期"
+    elif zip_state == "none":
+        head = f"{git} · 无 zip 层"
+    elif zip_state == "failed":
+        head = f"{git} · zip 未写"
+    else:
+        head = f"本地 {written} 处 · {git}"
     errors = backup.get("errors") or []
     if errors:
-        return f"  备份  {at}  本地 {written} 处 · {git} · 错误 {len(errors)}：{str(errors[0])[:60]}"
-    return f"  备份  {at}  本地 {written} 处 · {git} · 最近无错误"
+        return f"  备份  {at}  {head} · 错误 {len(errors)}：{str(errors[0])[:60]}"
+    return f"  备份  {at}  {head} · 最近无错误"
 
 
 _WEEKDAY_CN = "一二三四五六日"

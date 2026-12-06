@@ -258,6 +258,7 @@ class TestScaffoldWorkspace(unittest.TestCase):
         self.assertTrue(backup.is_file(), "备份配置要装好，否则每日备份永远不跑")
         cfg = json.loads(backup.read_text(encoding="utf-8"))
         self.assertEqual(cfg["keep"], 30)
+        self.assertEqual(cfg["zipEveryDays"], 7, "默认应每周打一份完整 zip 冷备")
         self.assertIsInstance(cfg["targets"], list)
         # 目标里不能出现源盘自己的盘符（同盘不算备份）
         src = ws.drive.upper()
@@ -284,7 +285,7 @@ class TestScaffoldWorkspace(unittest.TestCase):
             self._run(args)
         cfg = json.loads((Path(args.workspace) / "rules" / "backup.json").read_text(encoding="utf-8"))
         git = cfg["git"]
-        self.assertTrue(git["dir"].endswith("git-archive"), git)
+        self.assertTrue(git["dir"].endswith("Hermes_RTC_Backup"), git)
         self.assertEqual(git["remotes"], [], "默认只做本地镜像，不能假装有异地远端")
 
     def test_no_ics_and_no_git_are_opt_out(self):
@@ -310,7 +311,8 @@ class TestScaffoldWorkspace(unittest.TestCase):
         self.assertIn("git", added)
         self.assertEqual(cfg["keep"], 7, "补默认层不能改用户已有的 keep")
         self.assertEqual(cfg["targets"], old["targets"], "补默认层不能改用户已有的 targets")
-        self.assertTrue(cfg["git"]["dir"].endswith("git-archive"), cfg)
+        self.assertEqual(cfg["zipEveryDays"], 7, "老配置要补上 zip 冷备间隔")
+        self.assertTrue(cfg["git"]["dir"].endswith("Hermes_RTC_Backup"), cfg)
 
     def test_default_routine_actually_plans(self):
         args = self._base()
