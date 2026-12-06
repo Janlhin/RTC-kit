@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RTC-kit 回归测试：进程级 E2E。
+"""Rules_Todo_Cron 回归测试：进程级 E2E。
 
 每个用例在临时工作区里用真实 CLI 调用 code/rtc.py，断言退出码、stdout
 （投递内容）与状态文件。零外部依赖——只用标准库。

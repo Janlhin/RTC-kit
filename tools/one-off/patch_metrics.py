@@ -3,7 +3,7 @@
 
 历史脚本，保留只为留痕。用法：
 
-    python tools/one-off/patch_metrics.py --repo <RTC-kit 仓库根目录>
+    python tools/one-off/patch_metrics.py --repo <Rules_Todo_Cron 仓库根目录>
 
 默认取当前工作目录；不再硬编码某台机器的临时路径。
 """
@@ -16,7 +16,7 @@ import pathlib
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="把 rtc_metrics.py 的 cmd_metrics 拆成 helpers")
-    ap.add_argument("--repo", default=".", help="RTC-kit 仓库根目录（默认当前目录）")
+    ap.add_argument("--repo", default=".", help="Rules_Todo_Cron 仓库根目录（默认当前目录）")
     args = ap.parse_args()
 
     p = pathlib.Path(args.repo).resolve() / "code" / "rtc_metrics.py"

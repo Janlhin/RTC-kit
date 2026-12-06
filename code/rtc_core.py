@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RTC-kit 确定性核心：契约校验、状态写入、计划生成、到点判断与各命令。
+"""Rules_Todo_Cron 确定性核心：契约校验、状态写入、计划生成、到点判断与各命令。
 
 设计要点（与 rtc.py 拆分前一致，逐字未改）：
   1. 不调用模型。判断"该不该响"是纯布尔逻辑。
@@ -4739,7 +4739,7 @@ def _today_for_tasks() -> date:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="rtc", description="RTC-kit 确定性核心")
+    p = argparse.ArgumentParser(prog="rtc", description="Rules_Todo_Cron 确定性核心")
     p.add_argument("--workspace", default=None)
     sub = p.add_subparsers(dest="cmd", required=True)
 
