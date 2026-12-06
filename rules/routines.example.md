@@ -108,7 +108,7 @@ cron 只能给一套触发表达式，**日期类型差异由技能按「星期 
 2. 生成窗口，`start` / `end` 补齐年月日与时区偏移（IANA 时区按当时偏移，旧固定偏移用 `{{TZ_OFFSET}}`）
 3. `expectFires` = 窗口分钟数 ÷ 间隔 + 1
 4. `planDate` = 今天，`rev` + 1
-5. 昨天遗留的 `pending` / `ringing` 判 `missed`，压一行进 `history`（保留 14 天）
+5. 昨天遗留的 `pending` / `ringing` 压一行进 `history`（保留 14 天）：`required` 判 `missed`；`none` / `optional` 不算漏响——响过记 `delivered`，没响过记 `skipped`
 6. 校验窗口数与 `expectFires` 合计，不符就别写，记一条错误
 
 **幂等**：`planDate` 已是今天且由日切生成过，直接跳过。

@@ -131,7 +131,8 @@ v1 的改期**次日生效**：今天的窗口在日切后就已经固定，改�
 ```bash
 python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
   --id <id> --label "<文案>" --start HH:MM --end HH:MM [--interval <分钟>] \
-  [--ack "<确认词>"] [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
+  [--ack "<确认词>"] [--ack-policy required|none|optional] \
+  [--valid-from YYYY-MM-DD] [--valid-until YYYY-MM-DD] \
   [--format report|report-fallback|summary|follow|none] [--expect-fires N] \
   [--checklist "<清单项>" ...] [--checklist-repeat | --checklist-once] \
   [--oneoff [--date YYYY-MM-DD]] [--update] [--dry-run]
@@ -157,6 +158,7 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} add-window \
 - 一次性窗口可省略 `--interval`（间隔对「只响一次」没有意义，默认 1）
 - 不带 `--update` 时，同 id 已存在会以退出码 `4` 拒绝；要改就加 `--update`（字段级合并，没提到的字段保留）
 - `--dry-run` 只打印将写入的窗口，不落盘
+- `--ack-policy` 确认策略：`required`（缺省，到点必须回话，过期未确认记 missed）；`none`（播报型，念完即完成，不等回话，永不记漏响）；`optional`（回话可选，没回也不算漏，简报里标「未确认」）。不带字段的旧提醒一律按 `required` 处理，不用迁移
 - `--format report` 与 `--format report-fallback` 不能同时启用（退出码 `3`）
 - 写入走统一印章，下次 `plan` 生效；当天 `alarms.json` 不动
 
@@ -299,6 +301,14 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} check --window pack --i
 | `planDate` / `planKind` / `windows` / `history` / `rev` | `rtc.py plan` |
 
 写之前读 `rev`、写入后 `rev + 1`；发现 `rev` 已变则放弃写入、记一条 `concurrent_write`、不重试不合并。
+
+⚠️ **`due` 会真实写账本。** 带 `--now` 跑 `due` 不是只读演练：判定命中就会写 `alarms.json` / `history.db` / 审计 jsonl / 心跳，真提醒可能被这次回溯吞掉。要在不改账本的前提下看「本来会响什么、本来会记什么」，加 `--dry-run`：
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} due --dry-run --now <ISO 时刻>
+```
+
+`--dry-run` 在临时副本上跑同一套判定，真实账本一个字节不动；不带它的 `due --now` 保持可写，cron 与回溯需要这条路径。
 
 ## §6.1 查状态
 

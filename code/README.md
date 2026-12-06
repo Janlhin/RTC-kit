@@ -207,6 +207,7 @@ python rtc.py postpone --window travel --days 3             # 往后推 3 天
 | `disabled` | `alarm-state.windows[]` | 状态快照里的记录 |
 | `cancelled` | `alarm-state` 的 `state` 枚举 | 新终态：被用户取消 |
 | `cancelledAt` | `alarm-state.windows[]` | 被取消的时刻 |
+| `ackPolicy` | `routine.alarmWindows[]` / `alarm-state.windows[]` | 确认策略：`required`（缺省，必须 ack）/ `none` 播报型开火即完成 / `optional` 确认可选；后两者不记 missed |
 
 全部窗口都被停用时，那一天是**合法空日**（静默），不是配置错误。
 
