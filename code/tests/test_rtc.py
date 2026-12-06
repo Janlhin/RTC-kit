@@ -889,6 +889,220 @@ class TestChecklistRepeat(RtcCase):
         self.assertEqual(win["expectFires"], 3)
 
 
+class TestRepeatGroup(RtcCase):
+    """#154 方案 A：组提醒（联播）原生支持——一个窗口响 N 次，ack 一次整组停。"""
+
+    def _add(self, *extra):
+        r = base_routine()
+        r["alarmWindows"] = []
+        self.write_routine(r)
+        return self.cli(
+            "add-window",
+            "--id",
+            "nap",
+            "--label",
+            "午睡起床",
+            "--start",
+            "17:00",
+            "--end",
+            "17:30",
+            "--interval",
+            "10",
+            "--repeat",
+            "3",
+            *extra,
+        )
+
+    def test_add_window_persists_repeat_budget(self):
+        rc, out, err = self._add()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        r = json.loads((self.ws / "rules" / "routines.json").read_text("utf-8"))
+        w = next(x for x in r["alarmWindows"] if x["id"] == "nap")
+        self.assertTrue(w["repeatGroup"])
+        self.assertEqual(w["intervalMin"], 10)
+        self.assertEqual(w["expectFires"], 3)
+
+    def test_due_fires_repeat_times_then_stops(self):
+        self.assertEqual(self._add()[0], 0)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        self.assertEqual(self.window("nap")["expectFires"], 3)
+
+        rc, first, _ = self.cli("due", now="2026-12-05T17:00:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertIn("午睡起床", first)
+        self.assertEqual(self.window("nap")["fireCount"], 1)
+
+        rc, early, _ = self.cli("due", now="2026-12-05T17:05:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(early, "", "未到间隔必须静默")
+
+        rc, second, _ = self.cli("due", now="2026-12-05T17:10:00+08:00")
+        self.assertIn("第 2 次", second)
+        self.assertEqual(self.window("nap")["fireCount"], 2)
+
+        rc, third, _ = self.cli("due", now="2026-12-05T17:20:00+08:00")
+        self.assertIn("第 3 次", third)
+        self.assertEqual(self.window("nap")["fireCount"], 3)
+
+        rc, after, _ = self.cli("due", now="2026-12-05T17:30:00+08:00")
+        self.assertEqual(rc, 0)
+        self.assertEqual(after, "", "响满 N 次后不再触发")
+
+    def test_ack_once_stops_remaining(self):
+        self.assertEqual(self._add()[0], 0)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        self.cli("due", now="2026-12-05T17:00:00+08:00")
+        self.assertEqual(self.window("nap")["state"], "ringing")
+
+        rc, _, err = self.cli("ack", "--text", "起了", now="2026-12-05T17:01:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("nap")["state"], "acked")
+
+        for moment in ("17:10:00", "17:20:00"):
+            rc, out, _ = self.cli("due", now=f"2026-12-05T{moment}+08:00")
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "", "ack 一次后剩余次数不得再触发")
+
+    def test_repeat_rejects_oneoff(self):
+        rc, _, err = self._add("--oneoff")
+        self.assertEqual(rc, 3)
+        self.assertIn("--oneoff", err)
+
+    def test_repeat_rejects_checklist(self):
+        rc, _, err = self._add("--checklist", "喝水")
+        self.assertEqual(rc, 3)
+        self.assertIn("清单", err)
+
+    def test_repeat_rejects_bad_fit(self):
+        r = base_routine()
+        r["alarmWindows"] = []
+        self.write_routine(r)
+        rc, _, err = self.cli(
+            "add-window",
+            "--id",
+            "bad",
+            "--label",
+            "排不下",
+            "--start",
+            "17:00",
+            "--end",
+            "17:30",
+            "--interval",
+            "30",
+            "--repeat",
+            "5",
+        )
+        self.assertEqual(rc, 3)
+        self.assertIn("排不进", err)
+
+    def test_repeat_requires_positive_count(self):
+        r = base_routine()
+        r["alarmWindows"] = []
+        self.write_routine(r)
+        rc, _, err = self.cli(
+            "add-window",
+            "--id",
+            "bad",
+            "--label",
+            "零次",
+            "--start",
+            "17:00",
+            "--end",
+            "17:30",
+            "--interval",
+            "10",
+            "--repeat",
+            "0",
+        )
+        self.assertEqual(rc, 3)
+        self.assertIn("--repeat", err)
+
+    def test_plain_window_keeps_span_arithmetic(self):
+        # 不带 --repeat：expectFires 仍按跨度/间隔算术算（07:00–07:25 / 5 = 6 次）
+        self.write_routine(base_routine())
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+        self.assertEqual(self.window("wake")["expectFires"], 6)
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "本解释器没有 jsonschema")
+    def test_repeat_group_accepted_by_routine_schema(self):
+        import jsonschema
+
+        schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+        validator = jsonschema.Draft202012Validator(
+            schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+        )
+        good = base_routine()
+        good["alarmWindows"][0].update({"repeatGroup": True, "intervalMin": 10, "expectFires": 3})
+        self.assertEqual(list(validator.iter_errors(good)), [])
+
+
+class TestAckAutoPick(RtcCase):
+    """#154：省略 --window 时的自动挑选——ringing > 最近触发 > 拒绝。"""
+
+    def _two_windows(self):
+        r = base_routine()
+        # 09:00–10:25 跨度 25 分钟 / 5 分钟 = 6 次，与 expectFires 算术自洽
+        r["alarmWindows"] = [
+            {
+                "id": "early",
+                "label": "早间",
+                "start": "10:00",
+                "end": "10:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            },
+            {
+                "id": "later",
+                "label": "晚间",
+                "start": "10:00",
+                "end": "10:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            },
+        ]
+        self.write_routine(r)
+        self.cli("plan", now="2026-12-05T06:00:00+08:00")
+
+    def _patch_window(self, wid, **patch):
+        state = self.state()
+        for w in state["windows"]:
+            if w["id"] == wid:
+                w.update(patch)
+        (self.ws / "state" / "alarms.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def test_ringing_picks_most_recent_last_fired(self):
+        self._two_windows()
+        self._patch_window("early", state="ringing", fireCount=1, lastFiredAt="2026-12-05T10:05:00+08:00")
+        self._patch_window("later", state="ringing", fireCount=1, lastFiredAt="2026-12-05T10:20:00+08:00")
+        rc, _, err = self.cli("ack", "--text", "好了", now="2026-12-05T10:21:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("later")["state"], "acked")
+        self.assertEqual(self.window("early")["state"], "ringing", "不该挑更早响过的")
+
+    def test_picks_recently_fired_over_never_fired_without_ringing(self):
+        self._two_windows()
+        # 都不在响：early 从未触发（pending + lastFiredAt 空），later 10:15 响过一次
+        self._patch_window("early", state="pending", fireCount=0, lastFiredAt=None)
+        self._patch_window("later", state="pending", fireCount=1, lastFiredAt="2026-12-05T10:15:00+08:00")
+        rc, _, err = self.cli("ack", "--text", "好了", now="2026-12-05T10:20:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("later")["state"], "acked")
+        self.assertEqual(self.window("early")["state"], "pending", "未触发的不该压过刚响过的")
+
+    def test_rejects_when_nothing_operable(self):
+        self._two_windows()
+        self._patch_window("early", state="acked", ackedAt="2026-12-05T09:05:00+08:00")
+        self._patch_window("later", state="acked", ackedAt="2026-12-05T10:05:00+08:00")
+        rc, _, err = self.cli("ack", "--text", "好了", now="2026-12-05T10:21:00+08:00")
+        self.assertEqual(rc, 4)
+        self.assertIn("现在没有在响的提醒", err)
+
+
 class TestDueMultiHit(RtcCase):
     """#152：同一 tick 命中的多个窗口要一起发，不能互相排队。"""
 
