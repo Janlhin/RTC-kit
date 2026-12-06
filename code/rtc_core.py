@@ -2421,18 +2421,66 @@ def _pre_fire_candidates(w: dict[str, Any], now: datetime) -> list[dict[str, Any
     return cands
 
 
+def _dry_run_shadow() -> Path:
+    """把真实工作区整份复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
+
+    副本与真实工作区一一对应：判定读的是真实时刻表 / 账本，推演中要写出去的
+    状态、历史、审计、心跳、简报块都只碰副本，真实文件一个字节不动。
+    """
+    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-"))
+    if WORKSPACE.exists():
+        shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True)
+    return shadow
+
+
+def _dry_run_diff(pre: dict[str, Any] | None, post: dict[str, Any] | None) -> list[str]:
+    """对比推演前后的账本窗口，列出「本来会写什么、为什么」。"""
+    lines: list[str] = []
+    if not post:
+        lines.append("本来不会生成账本变更（没有可推演的状态）。")
+        return lines
+    pre_wins = {w["id"]: w for w in (pre or {}).get("windows", [])}
+    for w in post.get("windows", []):
+        before = pre_wins.get(w["id"])
+        label = w.get("label") or w["id"]
+        fires = int(w.get("fireCount") or 0)
+        state = str(w.get("state"))
+        reason = str(w.get("missedReason") or "")
+        if before is None:
+            lines.append(f"本来会排进账本：{label}（{state}）")
+            continue
+        before_fires = int(before.get("fireCount") or 0)
+        before_state = str(before.get("state"))
+        if fires > before_fires:
+            lines.append(f"本来会开火：{label}（第 {fires} 次）")
+        elif state == "missed":
+            lines.append(f"本来会记为 missed：{label}（{reason or 'window_expired'}）")
+        elif state != before_state:
+            lines.append(f"本来会收口：{label} {before_state} → {state}")
+    return lines
+
+
 def cmd_due(args: argparse.Namespace) -> int:
     """due 入口：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
 
     `_due_eval` 的所有 return 0（含「正确判定为静默」）都算判定完整走完；
     异常（Validation / Conflict 冒泡到 main 的非 0 退出）不会走到 ok 标记，
     于是 lastOkAt 停在最后一次真正成功的判定上——这正是外部看门狗要读的值。
+
+    `--dry-run` 把整份工作区复制到临时影子目录再跑同一套判定：账本 / 历史 /
+    审计 / 心跳 / 简报块的写入全部落在副本里，真实工作区字节不动，只在 stdout
+    说明本来会写什么。
     """
+    dry_run = bool(getattr(args, "dry_run", False))
+    real_ws = WORKSPACE
+    if dry_run:
+        set_workspace(_dry_run_shadow())
     routine = load_routine()
     for line in take_notices():
         print(line)
     tz = resolve_tz(routine)
     now = parse_iso(args.now, tz) if args.now else now_for(routine)
+    pre_state = deepcopy(load_state()) if dry_run else None
     # 先记下「本次刷新之前」的心跳：自检要看的是上一次到底有没有判完，
     # 不能拿自己刚写的 attemptAt 冒充证据。
     hb_before = read_heartbeat()
@@ -2446,6 +2494,8 @@ def cmd_due(args: argparse.Namespace) -> int:
         # 但自检不能借这次机会投递告警：它对账的是旧账本，喊出来的多半是假警报。
         # 对外仍是空 stdout + 退出 0。
         touch_heartbeat(now, ok=True)
+        if dry_run:
+            set_workspace(real_ws)
         return 0
     if rc == 0:
         # 自检跟着 due 走：plan 一天只跑一次，崩了 due 还活着。
@@ -2455,6 +2505,15 @@ def cmd_due(args: argparse.Namespace) -> int:
             for line in self_check(state, now, heartbeat=(hb_before, hb_attempt_before)):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
+    if dry_run:
+        post_state = load_state()
+        print(
+            "[dry-run] 预演模式：以下判定在临时副本上推演；真实账本（alarms.json / "
+            "history.db / audit.jsonl / 心跳 / 简报块）一字节未写。"
+        )
+        for line in _dry_run_diff(pre_state, post_state):
+            print(f"[dry-run] {line}")
+        set_workspace(real_ws)
     return rc
 
 
@@ -4797,6 +4856,11 @@ def main(argv: list[str] | None = None) -> int:
 
     sd = sub.add_parser("due")
     sd.add_argument("--now")
+    sd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只预演本次 tick 判定，不写账本 / 历史 / 审计 / 心跳（验证用）",
+    )
     sd.add_argument(
         "--bootstrap",
         action="store_true",
