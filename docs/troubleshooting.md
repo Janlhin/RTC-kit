@@ -289,17 +289,32 @@ hermes gateway restart   # 配置生效
 `state/schedule/<日期>.json` 是永久档案，但默认只存在**一块盘**上。那块盘坏了、系统重装了，
 一年后想查"那天几点出门"就什么都查不到。所以每天 `rtc-plan` 会顺手备份一次。
 
-**存哪儿**：另一块本地盘上的 `RTC-Backup` 目录（不写源盘——同盘不算备份）。
-没有 `rules/backup.json` 时，程序自动挑除源盘以外的固定盘：
+**存哪儿**：安装器会把除源盘以外的固定盘写成 `rules/backup.json` 的 `targets`（例如
+`D:\RTC-Backup`、`E:\RTC-Backup`），并在第一个目标盘里建本地 Git 镜像
+`git-archive/`。没有 `rules/backup.json` 时程序**不会自己扫盘**，也不会备份——`status`
+会显示「尚未备份」，手动 `backup` 会提示先用 `--to` 指定目录。
 
 ```
 D:\RTC-Backup\RTC-20261116.zip
 E:\RTC-Backup\RTC-20261116.zip
+D:\RTC-Backup\git-archive\          # 默认本地 Git 镜像（按天提交）
 ```
 
 **里面装了什么**：`rules/routines.json`、`state/alarms.json`、`state/routine-seal.json`、
-全部 `state/schedule/*.json`、`state/backups/*.json`、**`state/metrics.db` 与它的文本导出
-`state/metrics.sql`**、`AGENTS.md`、`tasks.md`。
+全部 `state/schedule/*.json`、`state/backups/` 下程序自己写的三类 routines 底稿与
+`tasks.*.md` 底稿、**`state/metrics.db` 与它的文本导出 `state/metrics.sql`**、`AGENTS.md`、`tasks.md`，
+以及 L2 的真相与追溯数据：
+
+- `calendar/<YYYY>.ics`：事件台账真相（有 `.ics` 才收）。
+- `state/history.db`：执行历史的 SQLite **一致性快照**；WAL 里已提交但还没 checkpoint 的
+  事务也会被收进去，恢复时不需要再带 `-wal` / `-shm`。
+- `state/audit.jsonl`：只追加的审计流。
+- `state/events.json`：P1/P2 事件影子账本（存在才收）。
+
+> **默认开三层**：安装器默认写入本地多盘 `targets`、本地 Git 镜像 `git-archive/`，
+> 并执行一次 `calendar/*.ics` 迁移；`history.db` / `metrics.db` 在首次 `plan` / `due`
+> 时自动生成。没有第二块盘时本地 zip 与 Git 会跳过；Git 的**异地远端**仍要自己往
+> `git.remotes` 里加地址，默认只做本地提交，不冒充异地备份。
 
 > metrics 以前要手动跑 `rtc.py metrics sync`，现在 `plan` 每天顺手同步一次，
 > 所以「这周漏了几次」这类统计从第一天起就有数据。`.db` 是射频库，`.sql` 是它的文本版
@@ -315,11 +330,14 @@ E:\RTC-Backup\RTC-20261116.zip
 | 不进备份 | 为什么 |
 |---|---|
 | `state/gateway.heartbeat`、`gateway.lifecycle.json`、`gateway.start-attestation.json`、`dashboard_clients.heartbeat` | 这些是**宿主网关写的**，只是目录共享才落在 `state/`。RTC 自己的心跳是 `state/heartbeat.json` |
+| `state/calendar-index.db` | 派生只读索引，能从 `.ics` 全量重建；收它只会把缓存当真相 |
+| `state/.backup-last.json`、`state/.remote-sync-last.json` | 只是「这次跑没跑过」的记账，不是档案；恢复后显示「尚未备份」是正常的 |
 | `state/backups/routines.<时间>.json` 这类手抄副本 | 只收程序自己写的三类：`routines.program-last.json`、`routines.handedit-*`、`routines.corrupt-*`。否则归档里会出现两份 routines，没人分得清哪份是真的 |
 | `state/backups/_model-made/` | 模型或人手动 `cp` 的东西统一隔离在这，永不归档 |
 | `state/archive/` | 一次性归档（如模型写的 issues 快照），不进每日备份 |
 
-**多久一次、留几份**：每天一次（同一天重复跑不会重写），每个盘留最近 30 份（约 30 KB/天）。
+**多久一次、留几份**：每天一次（同一天重复跑不会重写），每个盘留最近 30 份；单份大小随
+`history.db` / `audit.jsonl` 增长，不再是固定几十 KB。
 
 **想改目标盘或保留天数**，写一份 `rules/backup.json`：
 

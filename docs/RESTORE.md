@@ -25,7 +25,14 @@ zip 里是这些文件（缺哪个说明那天那个文件还不存在，不是�
 | `state/routine-seal.json` | 时刻表印章（防手改） |
 | `state/metrics.sql` / `state/metrics.db` | 执行流水 |
 | `state/schedule/YYYY-MM-DD.json` | 每日永久快照（一天一个） |
+| `calendar/YYYY.ics` | L2 事件台账真相（有 `.ics` 才收） |
+| `state/history.db` | 执行历史 SQLite 一致性快照（含 WAL 里已提交的事务） |
+| `state/audit.jsonl` | 只追加的审计流 |
+| `state/events.json` | P1/P2 事件影子账本（存在才收） |
 | `AGENTS.md` / `tasks.md` | 模型读的行程与任务 |
+
+`state/calendar-index.db` 刻意不在 zip 里：它是 `.ics` 的派生只读索引，恢复 `.ics` 后
+重建即可，不能把缓存当真相。
 
 每个目标盘保留最近 `keep` 份（默认 30），更早的靠 `state/schedule/` 里的快照本身留住。
 
@@ -196,8 +203,8 @@ $HSCRIPTS = Join-Path $ROOT 'harness-scripts'
 $HSKILLS = Join-Path $ROOT 'harness-skills'
 New-Item -ItemType Directory -Force $WS,$TARGET,$RESTORE,$HSCRIPTS,$HSKILLS | Out-Null
 
-# 1. 安装器初始化工作区（脚本 / 技能重定向到临时目录）
-python install.py --workspace $WS --harness-scripts-dir $HSCRIPTS --harness-skills-dir $HSKILLS
+# 1. 安装器初始化工作区（脚本 / 技能重定向到临时目录；演练不启用默认 ICS/Git）
+python install.py --workspace $WS --harness-scripts-dir $HSCRIPTS --harness-skills-dir $HSKILLS --no-ics --no-git
 
 # 2. 备份目标先改成 <TARGET>：安装器默认会扫 D:/E: 等非源盘写进 rules/backup.json 的
 #    targets，不改的话第 3 步 plan 的自动备份会写到真机盘
