@@ -526,7 +526,12 @@ def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
     snap: dict[str, dict[str, str]] = {}
     for name, cmd in commands.items():
         rc, out, err = _run(cmd)
-        snap[name] = {"rc": _sha(str(rc)), "stdout": _sha(_norm_status(name, out)), "stderr": _sha(err), "rc_value": str(rc)}
+        snap[name] = {
+            "rc": _sha(str(rc)),
+            "stdout": _sha(_norm_status(name, out)),
+            "stderr": _sha(err),
+            "rc_value": str(rc),
+        }
     return snap
 
 

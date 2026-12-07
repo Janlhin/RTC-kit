@@ -18,7 +18,7 @@ import os
 import subprocess
 import sys
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -63,9 +63,7 @@ class FakeClockMixin:
             mock.patch.object(rtc_clock, "set_workspace", lambda path: None),
             mock.patch.object(rtc_clock, "set_test_now", lambda iso: None),
             mock.patch.object(rtc_clock, "now", lambda tz=None: _FIXTURE_DT),
-            mock.patch.object(
-                rtc_clock, "utcnow", lambda: _FIXTURE_DT.astimezone(timezone.utc)
-            ),
+            mock.patch.object(rtc_clock, "utcnow", lambda: _FIXTURE_DT.astimezone(UTC)),
             mock.patch.object(rtc_clock, "timestamp", lambda: _FIXTURE_DT.timestamp()),
             mock.patch.object(rtc_clock, "state_info", lambda: dict(FAKE_INFO if info is None else info)),
             mock.patch.object(rtc_clock, "sync", lambda *, force=False: {}),
@@ -118,9 +116,7 @@ class TestClockSubcommand(RtcCase, FakeClockMixin):
         with mock.patch.object(rtc_clock, "cmd_clock", side_effect=fake_cmd_clock):
             rc, out, err = _run_main(["clock", "--json", "--refresh", "--all"])
         self.assertEqual(rc, 0, err)
-        self.assertEqual(
-            captured, {"json": True, "refresh": True, "all": True}
-        )
+        self.assertEqual(captured, {"json": True, "refresh": True, "all": True})
 
     def test_clock_default_is_read_cache(self):
         captured: dict[str, bool] = {}
@@ -134,9 +130,7 @@ class TestClockSubcommand(RtcCase, FakeClockMixin):
         with mock.patch.object(rtc_clock, "cmd_clock", side_effect=fake_cmd_clock):
             rc, _, err = _run_main(["clock"])
         self.assertEqual(rc, 0, err)
-        self.assertEqual(
-            captured, {"json": False, "refresh": False, "all": False}
-        )
+        self.assertEqual(captured, {"json": False, "refresh": False, "all": False})
 
 
 class TestClockDisplay(RtcCase, FakeClockMixin):
@@ -146,9 +140,7 @@ class TestClockDisplay(RtcCase, FakeClockMixin):
         self.patch_clock()
 
     def test_now_json_reports_source_offset_and_health(self):
-        rc, out, err = _run_main(
-            ["--workspace", str(self.ws), "now", "--json", "--now", FIXTURE_NOW]
-        )
+        rc, out, err = _run_main(["--workspace", str(self.ws), "now", "--json", "--now", FIXTURE_NOW])
         self.assertEqual(rc, 0, err)
         data = json.loads(out)
         clock = data["clock"]
@@ -169,9 +161,7 @@ class TestClockDisplay(RtcCase, FakeClockMixin):
         self.assertEqual(data["clock"]["offset"], 0.012)
 
     def test_now_text_shows_clock_line(self):
-        rc, out, err = _run_main(
-            ["--workspace", str(self.ws), "now", "--now", FIXTURE_NOW]
-        )
+        rc, out, err = _run_main(["--workspace", str(self.ws), "now", "--now", FIXTURE_NOW])
         self.assertEqual(rc, 0, err)
         self.assertIn("时钟  cache", out)
         self.assertIn("offset 0.012", out)
@@ -182,18 +172,14 @@ class TestClockDisplay(RtcCase, FakeClockMixin):
     def test_missing_health_counts_do_not_crash(self):
         lean = {"source": "ntp", "offset": -0.004}
         self.patch_clock(info=lean)
-        rc, out, err = _run_main(
-            ["--workspace", str(self.ws), "now", "--json", "--now", FIXTURE_NOW]
-        )
+        rc, out, err = _run_main(["--workspace", str(self.ws), "now", "--json", "--now", FIXTURE_NOW])
         self.assertEqual(rc, 0, err)
         data = json.loads(out)
         self.assertEqual(data["clock"]["source"], "ntp")
         self.assertEqual(data["clock"]["offset"], -0.004)
         for key in ("ok", "fail", "backoff"):
             self.assertNotIn(key, data["clock"])
-        rc, out, err = _run_main(
-            ["--workspace", str(self.ws), "now", "--now", FIXTURE_NOW]
-        )
+        rc, out, err = _run_main(["--workspace", str(self.ws), "now", "--now", FIXTURE_NOW])
         self.assertEqual(rc, 0, err)
         self.assertIn("时钟  ntp", out)
         self.assertNotIn("ok=", out)
@@ -206,9 +192,7 @@ class TestFailClose(RtcCase, FakeClockMixin):
         self.patch_clock()
 
     def test_clock_unavailable_exits_3(self):
-        with mock.patch.object(
-            rtc_clock, "now", side_effect=rtc_clock.ClockUnavailable("no source")
-        ):
+        with mock.patch.object(rtc_clock, "now", side_effect=rtc_clock.ClockUnavailable("no source")):
             rc, _, err = _run_main(["now"])
         self.assertEqual(rc, 3)
         self.assertIn("拒绝使用本机时间", err)
@@ -225,9 +209,7 @@ class TestDryRunCacheUntouched(RtcCase, FakeClockMixin):
         sentinel = b'{"sentinel": true}'
         cache.write_bytes(sentinel)
         before = cache.read_bytes()
-        rc, _, err = _run_main(
-            ["--workspace", str(self.ws), "due", "--dry-run", "--now", FIXTURE_NOW]
-        )
+        rc, _, err = _run_main(["--workspace", str(self.ws), "due", "--dry-run", "--now", FIXTURE_NOW])
         self.assertEqual(rc, 0, err)
         self.assertEqual(cache.read_bytes(), before)
         self.assertEqual(cache.read_bytes(), sentinel)
