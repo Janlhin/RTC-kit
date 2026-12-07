@@ -5301,6 +5301,8 @@ def main(argv: list[str] | None = None) -> int:
             return 3
         if getattr(args, "now", None) is not None:
             parse_iso(args.now, UTC)  # Validate syntax before early returns or file writes.
+            # 时钟层自己只在 RTC_TEST=1 下接受注入；非测试环境调用即空操作。
+            rtc_clock.set_test_now(args.now)
         rc = cast(int, args.func(args))
         if rc == 0 and not getattr(args, "dry_run", False):
             _sync_routine_truth_if_writer(args.func, args)
