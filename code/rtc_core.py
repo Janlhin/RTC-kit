@@ -5214,6 +5214,20 @@ def main(argv: list[str] | None = None) -> int:
     sno.add_argument("--json", action="store_true")
     sno.set_defaults(func=brief.cmd_now)
 
+    sck = sub.add_parser("clock", help="外部 NTP 时钟状态：来源 / 偏移 / 批次健康统计")
+    sck.add_argument("--json", action="store_true")
+    sck.add_argument(
+        "--refresh",
+        action="store_true",
+        help="批次轮询刷新时钟缓存（默认只读缓存 / 按需校对）",
+    )
+    sck.add_argument(
+        "--all",
+        action="store_true",
+        help="全量探测全部时钟源（纯诊断，慢）",
+    )
+    sck.set_defaults(func=rtc_clock.cmd_clock)
+
     sl = sub.add_parser("list", help="L2 行程本查询：事件 + 旧窗口（只读）")
     sl.add_argument("--date", help="YYYY-MM-DD，查这一天")
     sl.add_argument("--year", help="YYYY，查这一年 1/1–12/31")

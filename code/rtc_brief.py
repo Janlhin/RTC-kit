@@ -555,14 +555,21 @@ def now_context(args: argparse.Namespace) -> int:
     today = now.date().isoformat()
     stale = bool(plan_date) and plan_date != today
     kind = core.plan_kind(now.date(), routine) if routine else "unknown"
-    head = " · ".join(
-        [
-            f"[RTC 时间] {now.isoformat()} 周{_WEEKDAY_CN[now.weekday()]}",
-            f"planDate={plan_date or '无账本'}{'（已过期）' if stale else ''}",
-            f"planKind={kind}",
-            f"时区 {core.zone_label(routine)}",
-        ]
-    )
+    clock_info = _clock_info()
+    clock_seg = ""
+    if clock_info.get("source"):
+        clock_seg = f"时钟 {clock_info['source']}"
+        if clock_info.get("offset") is not None:
+            clock_seg += f" offset {clock_info['offset']}"
+    head_parts = [
+        f"[RTC 时间] {now.isoformat()} 周{_WEEKDAY_CN[now.weekday()]}",
+        f"planDate={plan_date or '无账本'}{'（已过期）' if stale else ''}",
+        f"planKind={kind}",
+        f"时区 {core.zone_label(routine)}",
+    ]
+    if clock_seg:
+        head_parts.append(clock_seg)
+    head = " · ".join(head_parts)
     print(head)
     if stale:
         print(
@@ -578,10 +585,12 @@ def now_context(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     if getattr(args, "context", False):
         return now_context(args)
+    clock_info = _clock_info()
     routine = core.load_routine()
     state = core.load_state()
     if not state:
         print("尚无计划。先跑：python rtc.py plan")
+        print("  " + _clock_line(clock_info))
         return 0
     rows = []
     for w in state["windows"]:
@@ -625,6 +634,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     "paused": paused,
                     "delivery": delivery,
                     "windows": rows,
+                    "clock": clock_info,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -632,6 +642,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         return 0
     print(f"{state['planDate']}  {state['planKind']}  rev={state['rev']}")
+    print("  " + _clock_line(clock_info))
     if ledger_stale:
         print(f"  ⚠ 账本是 {ledger_date} 的、不是今天——今天不会响；先跑一次 plan")
     if missing:
@@ -697,6 +708,30 @@ def _fallback_routine() -> dict[str, Any]:
 def _utc_offset(dt: datetime) -> str:
     raw = dt.strftime("%z")
     return f"{raw[:3]}:{raw[3:]}" if len(raw) == 5 else raw
+
+
+def _clock_info() -> dict[str, Any]:
+    """读外部时钟状态；时钟层异常时返回空 dict，绝不拖累时间作答。
+
+    健康计数（ok / fail / backoff）由时钟池批次回填，缺省就不在字典里展示。
+    """
+    try:
+        info = rtc_clock.state_info()
+    except Exception:
+        return {}
+    return dict(info) if isinstance(info, dict) else {}
+
+
+def _clock_line(info: dict[str, Any]) -> str:
+    """文本态一行时钟信息：来源 + offset，有健康计数再带上。字段顺序固定可断言。"""
+    source = info.get("source") or "unknown"
+    parts = [f"时钟  {source}"]
+    if info.get("offset") is not None:
+        parts.append(f"offset {info['offset']}")
+    for key in ("ok", "fail", "backoff"):
+        if info.get(key) is not None:
+            parts.append(f"{key}={info[key]}")
+    return " · ".join(parts)
 
 
 def _next_pending(state: dict[str, Any] | None, now: datetime, tz: Any) -> dict[str, Any] | None:
@@ -765,6 +800,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         "kind": "iana" if tz_key else "fixed_offset",
         "utcOffset": _utc_offset(now),
     }
+    clock_info = _clock_info()
     payload = {
         "now": now.isoformat(),
         "date": day.isoformat(),
@@ -772,6 +808,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         "weekday": "周" + "一二三四五六日"[day.weekday()],
         "dateKind": kind,
         "timezone": tz_info,
+        "clock": clock_info,
         "workspace": str(core.WORKSPACE),
         "plan": {
             "available": plan_available,
@@ -786,6 +823,7 @@ def cmd_now(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(f"{day.isoformat()} {payload['time']} {tz_info['utcOffset']}  {payload['weekday']}")
+    print(_clock_line(clock_info))
     tz_how = "IANA，夏令时自动跟随" if tz_key else "固定偏移（没有 IANA 名）"
     print(f"时区  {tz_info['name']}（{tz_how}）")
     print(f"工作区  {core.WORKSPACE}")
