@@ -622,3 +622,45 @@ Get-Content {{WORKSPACE_DIR}}\state\heartbeat.json -Raw
 - 定期（如每月）人工抽查一次任务本身是否还在跑。脚本只读不写，挂了不会污染 RTC 的 `state/`；排查时先看载体本身，再看心跳文件。
 
 **边界**：本脚本不覆盖「跑了但投递失败」（见 2.1）；不读 `attemptAt`；不做自动修复，发现异常只报不补。
+
+---
+
+## 13. 用假时刻验证：`--now` 会真写账本，验证请用 `due --dry-run`
+
+`--now <ISO>` 是测试 / 补跑入口（issue #170），但它**和生产链路共用同一套写入**：
+跑一次就把用户当天的提醒写成「已响」或「已漏」，事后看历史、看统计、看简报都是假的。
+
+具体会被改的东西：
+
+| 文件 | 被改成什么 |
+|---|---|
+| `state/alarms.json` | 窗口 `state` / `fireCount` / `lastFiredAt` / `rev` 按假时刻落盘 |
+| `state/history.db` | 多一条与假时刻对应的事件 |
+| `state/audit.jsonl` | 多一条 `due-fire` / `due-missed` 审计 |
+| `state/heartbeat.json` | `attemptAt` / `lastOkAt` 被写成假时刻 |
+| `AGENTS.md` | 简报区块被刷成假时刻的行程 |
+
+**验证「这一刻会不会响」只用预演：**
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} due --dry-run --now 2026-12-08T07:00:00+08:00
+```
+
+- 判定逻辑与真实 `due` 完全一致：plan 补建、missed 归档、命中判定、停摆恢复、自检都跑，
+  stdout 文案也一致；
+- 所有写入落在临时快照上，跑完即删，真实工作区一个字节都不改；
+- 唯一差别：当日备份与远端同步被跳过（它们写的是工作区之外的目标盘 / 仓库），
+  stderr 里会写一行说明；
+- 诊断里出现的路径是真实工作区路径，不会是临时目录。
+
+**其它命令没有预演。** `ack` / `plan` / `cancel` / `postpone` / `check` / `complete` /
+`disable` / `enable` 的 `--now` 都会真实改账本。要演练就在隔离工作区里跑：
+
+```bash
+python {{CODE_DIR}}/rtc.py --workspace <临时目录> due --now 2026-12-08T07:00:00+08:00
+```
+
+**已经用假时刻跑过一遍怎么办：** 别手改 `state/alarms.json`（它有 `rev` 校验）。
+按第 3 节先跑 `status --json` 看现状；确定要回到「今天还没响」的状态，最省事的做法是
+从当天的 `state/schedule/<今天>.json` 快照核对后走 `plan --force` 重建今天账本，
+`history.db` / `audit.jsonl` 里已有的假记录按第 11 节当故障记录处理，不要删库。

@@ -300,6 +300,24 @@ python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} check --window pack --i
 
 写之前读 `rev`、写入后 `rev + 1`；发现 `rev` 已变则放弃写入、记一条 `concurrent_write`、不重试不合并。
 
+## §6.0 用假时刻验证：`--now` 会真写账本，预演请用 `due --dry-run`
+
+`--now` 是测试 / 补跑入口，但它与生产链路**共用同一套写入**：跑一次就把用户当天
+的提醒写成「已响 / 已漏」，`alarms.json` 的 `rev`、`history.db`、`audit.jsonl`、
+`heartbeat.json`、`AGENTS.md` 的简报区块全都按你给的那个时刻落盘。
+
+- 只想验证「这一刻会不会响」→ 一律加 `--dry-run`：完整跑判定（含 plan 补建、missed
+  归档、恢复与自检），但只写在临时快照上，真实工作区一个字节都不改；stdout 文案与
+  真实 `due` 一致，唯一差别是当日备份与远端同步被跳过（诊断在 stderr 里说明）。
+- `ack` / `plan` / `cancel` / `postpone` / `check` / `complete` / `disable` / `enable`
+  的 `--now` **没有** dry-run：它们会真实改账本。要试验就在隔离工作区里跑
+  （`--workspace` 指到一个临时目录），别拿用户的工作区当沙盘。
+
+```bash
+# 预演（只读）：这一刻会不会响、会不会标 missed
+python {{CODE_DIR}}/rtc.py --workspace {{WORKSPACE_DIR}} due --dry-run --now 2026-12-08T07:00:00+08:00
+```
+
 ## §6.1 查状态
 
 ```

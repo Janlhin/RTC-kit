@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -65,6 +66,10 @@ DB = WORKSPACE / "state" / "metrics.db"
 SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
 
 GRACE_MIN = 15
+
+# `due --dry-run` 执行期间为 True。只影响「怎么说」，不影响「写不写」——
+# 写入隔离靠的是把 workspace 指到临时快照，而不是靠这个开关。
+_DRY_RUN = False
 
 
 class Conflict(Exception):
@@ -661,7 +666,8 @@ def _restore_from_last_backup() -> str | None:
 
     windows = len(data.get("alarmWindows") or [])
     msg = f"⚠️ {ROUTINE.name} 被写坏了，已从程序底稿自动恢复（{windows} 个窗口），提醒继续正常"
-    if bad:
+    # 预演时坏件留在临时快照里、跑完即删，报出那个路径等于让用户去找一份不存在的文件。
+    if bad and not _DRY_RUN:
         msg += f"；坏件留在 {bad}"
     return msg
 
@@ -2336,11 +2342,16 @@ def cmd_plan(args: argparse.Namespace) -> int:
         print(f"metrics: 自动同步失败 {type(e).__name__}: {e}", file=sys.stderr)
 
     # 每天跑一次本地多盘备份：真档案在 state/schedule/*.json，丢了就是永久丢失
-    try:
-        for line in archive.daily_backup(now):
-            print(line)
-    except Exception as e:  # 备份失败绝不能拖垮提醒本身
-        print(f"backup: 备份异常 {type(e).__name__}: {e}")
+    # 预演（due --dry-run）跳过：备份写的是 workspace 之外的目标盘 / git 仓库 /
+    # 远端仓库，预演不该在那些地方留下制品。
+    if getattr(args, "dry_run", False):
+        print("plan: --dry-run 预演，跳过当日备份与远端同步", file=sys.stderr)
+    else:
+        try:
+            for line in archive.daily_backup(now):
+                print(line)
+        except Exception as e:  # 备份失败绝不能拖垮提醒本身
+            print(f"backup: 备份异常 {type(e).__name__}: {e}")
 
     # 自检已随 #78 移到 due（plan 一天一次，崩了没人看；due 每 5 分钟活着）。
     # 这里只播自愈与手改的提示。
@@ -2419,8 +2430,90 @@ def _pre_fire_candidates(w: dict[str, Any], now: datetime) -> list[dict[str, Any
     return cands
 
 
+# ---------------------------------------------------------------- 只读预演（#170）
+
+# 预演快照只复制判定链路会读的东西：冷备 zip 不复制（dry-run 本来就不做备份），
+# 复制几十兆历史 zip 只会拖慢预演。
+_DRY_RUN_COPY_DIRS = ("rules", "state")
+_DRY_RUN_COPY_FILES = ("AGENTS.md", "tasks.md", "tasks-completed.md")
+_DRY_RUN_IGNORE = shutil.ignore_patterns("*.zip", "*.tmp", "*.tmp-*")
+
+
+def _snapshot_workspace(src: Path, dest: Path) -> None:
+    """把工作区里 due 判定需要读的文件复制到临时目录（`due --dry-run` 专用）。"""
+    for name in _DRY_RUN_COPY_DIRS:
+        s = src / name
+        if s.is_dir():
+            shutil.copytree(s, dest / name, ignore=_DRY_RUN_IGNORE, dirs_exist_ok=True)
+    for name in _DRY_RUN_COPY_FILES:
+        f = src / name
+        if f.is_file():
+            shutil.copy2(f, dest / name)
+
+
+def _scrub_temp_paths(text: str, tmp: Path, real: Path) -> str:
+    """把诊断里的临时工作区路径换回真实路径：预演输出不该暴露临时目录。"""
+    if not text:
+        return text
+    for a, b in ((str(tmp), str(real)), (tmp.as_posix(), real.as_posix())):
+        text = text.replace(a, b)
+    return text
+
+
+def _cmd_due_dry_run(args: argparse.Namespace) -> int:
+    """`due --dry-run`：在临时快照上完整跑一遍判定，真实工作区零写入。
+
+    判定逻辑一行不改——把 workspace 指到临时副本，跑完再切回来。于是 plan 补建、
+    missed 归档、命中判定、恢复与自检、history / audit / heartbeat / AGENTS.md
+    全都照原样发生，只是发生在临时目录里，结束后整目录删掉。
+
+    两处与真实 due 的差异（都只在 stderr 说明，stdout 文案不变）：
+
+    - 当日备份与远端同步被跳过——它们写的是 workspace 之外的目标盘 / 远端仓库，
+      预演不该在那里留下制品；
+    - 诊断里的临时路径会被换回真实路径，不暴露临时目录。
+    """
+    global _DRY_RUN
+    real_ws = WORKSPACE
+    tmp = Path(tempfile.mkdtemp(prefix="rtc-dryrun-"))
+    out, err = io.StringIO(), io.StringIO()
+    rc = 0
+    failure: BaseException | None = None
+    try:
+        _snapshot_workspace(real_ws, tmp)
+        set_workspace(tmp)
+        _DRY_RUN = True
+        NOTICES.clear()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = _due_tick(args)
+        except (Validation, Conflict) as e:
+            # 诊断里带的是临时路径：换成真实路径再冒泡给 main，输出才不像泄漏。
+            failure = type(e)(_scrub_temp_paths(str(e), tmp, real_ws))
+        finally:
+            # 切回真实工作区必须无条件发生：漏了它，后续命令会继续写临时目录。
+            _DRY_RUN = False
+            set_workspace(real_ws)
+            NOTICES.clear()  # 快照里的自愈提示不带到下一次调用
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    sys.stderr.write(_scrub_temp_paths(err.getvalue(), tmp, real_ws))
+    sys.stdout.write(_scrub_temp_paths(out.getvalue(), tmp, real_ws))
+    if failure is not None:
+        raise failure
+    return rc
+
+
 def cmd_due(args: argparse.Namespace) -> int:
-    """due 入口：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
+    """due 入口：带 `--dry-run` 时只预演，其余原样走真实账本。"""
+    if getattr(args, "dry_run", False):
+        return _cmd_due_dry_run(args)
+    return _due_tick(args)
+
+
+def _due_tick(args: argparse.Namespace) -> int:
+    """due 的真实链路：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
 
     `_due_eval` 的所有 return 0（含「正确判定为静默」）都算判定完整走完；
     异常（Validation / Conflict 冒泡到 main 的非 0 退出）不会走到 ok 标记，
@@ -2550,7 +2643,13 @@ def _due_eval(
             state = load_state()
     if not state or state.get("planDate") != today:
         try:
-            rc = cmd_plan(argparse.Namespace(now=now.isoformat(), force=False))
+            rc = cmd_plan(
+                argparse.Namespace(
+                    now=now.isoformat(),
+                    force=False,
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                )
+            )
         except Validation as e:
             # 配置坏了 → plan 抛错。due 不能跟着静默：今天一条都不会响，
             # 用户必须收到一条可投递的告警（每天一次，诊断细节在 stderr）。
@@ -4738,13 +4837,23 @@ def _today_for_tasks() -> date:
         return date.today()
 
 
+# 会写账本的子命令共用这段 `--now` 说明：伪造时刻是测试入口，但它与生产写入
+# 路径完全共用，验证一次就会把用户当天的提醒写成「已响 / 已漏」（issue #170）。
+_NOW_WRITE_WARNING = (
+    "按指定时刻执行（ISO 8601，测试 / 补跑用）。⚠️ 会真实写入账本："
+    "alarms.json、history.db、audit.jsonl、heartbeat、AGENTS.md 都按这个时刻落盘，"
+    "用户当天的提醒会被改。只想验证「这一刻会不会响」请用 "
+    "`due --dry-run --now <ISO>`，或在隔离的 --workspace 里跑。"
+)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="rtc", description="Rules_Todo_Cron 确定性核心")
     p.add_argument("--workspace", default=None)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("plan", help="生成今天账本；默认顺手预排明天")
-    sp.add_argument("--now")
+    sp.add_argument("--now", help=_NOW_WRITE_WARNING)
     sp.add_argument("--force", action="store_true")
     sp.add_argument(
         "--reset-ringing",
@@ -4755,7 +4864,15 @@ def main(argv: list[str] | None = None) -> int:
     sp.set_defaults(func=cmd_plan)
 
     sd = sub.add_parser("due")
-    sd.add_argument("--now")
+    sd.add_argument("--now", help=_NOW_WRITE_WARNING)
+    sd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "预演：完整跑一遍判定，但只在临时快照上写（账本 / 历史 / 审计 / 心跳 / AGENTS.md "
+            "全部不落真实工作区）；当日备份与远端同步跳过。验证伪造时刻请用它"
+        ),
+    )
     sd.add_argument(
         "--bootstrap",
         action="store_true",
@@ -4773,11 +4890,11 @@ def main(argv: list[str] | None = None) -> int:
     spa.add_argument("--days", type=int, help="停几天")
     spa.add_argument("--until", help="停到哪天（YYYY-MM-DD，不含当天）")
     spa.add_argument("--reason", help="为什么停（可写「出差」这种词）")
-    spa.add_argument("--now")
+    spa.add_argument("--now", help=_NOW_WRITE_WARNING)
     spa.set_defaults(func=cmd_pause)
 
     srs = sub.add_parser("resume", help="结束暂停，窗口立刻回来")
-    srs.add_argument("--now")
+    srs.add_argument("--now", help=_NOW_WRITE_WARNING)
     srs.set_defaults(func=cmd_resume)
 
     stt = sub.add_parser("touch-tasks", help="改 tasks.md 之前先留底稿（内容没变就不写）")
@@ -4804,7 +4921,7 @@ def main(argv: list[str] | None = None) -> int:
     sa = sub.add_parser("ack")
     sa.add_argument("--window")
     sa.add_argument("--text")
-    sa.add_argument("--now")
+    sa.add_argument("--now", help=_NOW_WRITE_WARNING)
     sa.add_argument("--date", help="只结束 YYYY-MM-DD 这一天的窗口（外部回调必填）")
     sa.add_argument("--source", choices=["external"], help="来源；外部平台适配器用 external")
     sa.add_argument("--event-id", dest="event_id", help="幂等键；同一事件重复回调只写一次")
@@ -4819,7 +4936,7 @@ def main(argv: list[str] | None = None) -> int:
     schk.add_argument("--window", required=True, help="窗口 id")
     schk.add_argument("--item", required=True, help="清单项：序号或名称")
     schk.add_argument("--undo", action="store_true", help="取消勾选")
-    schk.add_argument("--now")
+    schk.add_argument("--now", help=_NOW_WRITE_WARNING)
     schk.set_defaults(func=cmd_check)
 
     spo = sub.add_parser("postpone")
@@ -4827,7 +4944,7 @@ def main(argv: list[str] | None = None) -> int:
     spo.add_argument("--to", help="目标日期 YYYY-MM-DD（默认明天）")
     spo.add_argument("--days", type=int, help="往后推几天（默认 1）")
     spo.add_argument("--deadline", action="store_true", help="移动截止日而不是生效日")
-    spo.add_argument("--now")
+    spo.add_argument("--now", help=_NOW_WRITE_WARNING)
     spo.set_defaults(func=cmd_postpone)
 
     scan = sub.add_parser("cancel")
@@ -4840,7 +4957,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="撤销今天的取消：事件级配合 --uid/--alias，窗口级按审计痕迹恢复",
     )
-    scan.add_argument("--now")
+    scan.add_argument("--now", help=_NOW_WRITE_WARNING)
     scan.set_defaults(func=cmd_cancel)
 
     scom = sub.add_parser("complete")
@@ -4848,7 +4965,7 @@ def main(argv: list[str] | None = None) -> int:
     scom.add_argument("--uid", help="L2 事件 uid（事件级标完成）")
     scom.add_argument("--alias", help="L2 事件旧 id / 别名")
     scom.add_argument("--text", help="完成时的备注")
-    scom.add_argument("--now")
+    scom.add_argument("--now", help=_NOW_WRITE_WARNING)
     scom.set_defaults(func=cmd_complete)
 
     sce = sub.add_parser("create", help="L2 新建事件（结构化参数或 --when 中文短语）")
@@ -4869,7 +4986,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     sce.add_argument("--snooze", type=int, help="默认 snooze 时长（分钟，≥1）")
     sce.add_argument("--uid", help="显式指定稳定 uid（幂等重放用）；缺省自动生成")
-    sce.add_argument("--now")
+    sce.add_argument("--now", help=_NOW_WRITE_WARNING)
     sce.set_defaults(func=event_cmd.cmd_event_create)
 
     sed = sub.add_parser("edit", help="L2 按 uid/旧 id 局部更新事件")
@@ -4890,17 +5007,17 @@ def main(argv: list[str] | None = None) -> int:
         help="替换截止阶梯预警提前量（分钟，≥0），可重复",
     )
     sed.add_argument("--snooze", type=int, help="默认 snooze 时长（分钟，≥1）")
-    sed.add_argument("--now")
+    sed.add_argument("--now", help=_NOW_WRITE_WARNING)
     sed.set_defaults(func=event_cmd.cmd_event_edit)
 
     sdis = sub.add_parser("disable")
     sdis.add_argument("--window", required=True, help="窗口 id")
-    sdis.add_argument("--now")
+    sdis.add_argument("--now", help=_NOW_WRITE_WARNING)
     sdis.set_defaults(func=cmd_disable)
 
     sen = sub.add_parser("enable")
     sen.add_argument("--window", required=True, help="窗口 id")
-    sen.add_argument("--now")
+    sen.add_argument("--now", help=_NOW_WRITE_WARNING)
     sen.set_defaults(func=cmd_enable)
 
     sst = sub.add_parser("set-time")
