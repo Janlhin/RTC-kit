@@ -432,6 +432,11 @@ class TestCache(ClockCase):
         samples = self.make_synth_pool(4)
         self.install_synth_query(samples)
         rtc.sync()
+        cache = rtc._read_cache()
+        assert cache is not None
+        # Windows 的 monotonic 分辨率较粗，刚同步完 elapsed 可能正好 0.0，
+        # 会让「elapsed <= maxStale」误判成还新鲜；这里把时钟推进 10 秒，确定过期。
+        rtc._mono = lambda: float(cache["anchorMonotonic"]) + 10
         rtc._LIMITS["cacheTtlSec"] = -1
         rtc._LIMITS["maxStaleSec"] = 0
         rtc._query_source = lambda source: None  # 网络不可用
