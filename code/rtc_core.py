@@ -1911,7 +1911,7 @@ def delivery_summary(day: str) -> dict[str, Any]:
 
 
 def cmd_delivery(args: argparse.Namespace) -> int:
-    day = args.date or datetime.now(_fixed_offset(DEFAULT_OFFSET)).date().isoformat()
+    # 先判「有没有回执」再换算今天：没回执是退出 4，与时刻表读不读得出来无关。
     if not delivery_log().exists():
         print(
             "delivery: 还没有投递回执（state/delivery.log 不存在）——"
@@ -1919,6 +1919,8 @@ def cmd_delivery(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 4
+    # 「今天」跟工作区时区走（#181）：硬编码 +08:00 会让非东八区默认日期错一天。
+    day = args.date or now_for(load_routine()).date().isoformat()
     data = delivery_summary(day)
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -1934,8 +1936,11 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
     if args.result not in ("ok", "fail"):
         print(f"delivery-record: --result 只能是 ok / fail，收到 {args.result}", file=sys.stderr)
         return 3
-    tz = _fixed_offset(DEFAULT_OFFSET)
-    at = parse_iso(args.at, tz) if args.at else datetime.now(_fixed_offset(DEFAULT_OFFSET))
+    # at 的偏移必须与 due 同源：--at 没带偏移时按工作区时区解释（#181），
+    # 否则回执落在别的日期/偏移上，delivery 与 due 对不上账。
+    routine = load_routine()
+    tz = resolve_tz(routine)
+    at = parse_iso(args.at, tz) if args.at else now_for(routine)
     record_delivery(args.window or "-", args.target, args.result, args.error, at)
     print(f"delivery-record: 已记 {at.isoformat()} {args.result}")
     return 0
@@ -4789,7 +4794,7 @@ def main(argv: list[str] | None = None) -> int:
     stp.set_defaults(func=cmd_tasks_prep)
 
     sdl = sub.add_parser("delivery", help="查投递回执：某天到底发出去没有")
-    sdl.add_argument("--date", help="YYYY-MM-DD（默认今天）")
+    sdl.add_argument("--date", help="YYYY-MM-DD（默认工作区时区的今天）")
     sdl.add_argument("--json", action="store_true")
     sdl.set_defaults(func=cmd_delivery)
 
@@ -4798,7 +4803,7 @@ def main(argv: list[str] | None = None) -> int:
     sdr.add_argument("--target", required=True, help="投到哪个渠道 / 设备")
     sdr.add_argument("--result", required=True, help="ok / fail")
     sdr.add_argument("--error", help="失败原因，一行话")
-    sdr.add_argument("--at", help="投递时刻 ISO（默认现在）")
+    sdr.add_argument("--at", help="投递时刻 ISO（默认现在；没带偏移时按工作区时区解释）")
     sdr.set_defaults(func=cmd_delivery_record)
 
     sa = sub.add_parser("ack")
