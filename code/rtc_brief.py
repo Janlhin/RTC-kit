@@ -713,13 +713,22 @@ def _utc_offset(dt: datetime) -> str:
 def _clock_info() -> dict[str, Any]:
     """读外部时钟状态；时钟层异常时返回空 dict，绝不拖累时间作答。
 
-    健康计数（ok / fail / backoff）由时钟池批次回填，缺省就不在字典里展示。
+    健康计数（ok / fail / backoff）由时钟池批次回填；时钟层可能放在顶层，
+    也可能包在嵌套 ``health`` 字典里，这里两种形状都归一成顶层，缺省不展示。
     """
     try:
         info = rtc_clock.state_info()
     except Exception:
         return {}
-    return dict(info) if isinstance(info, dict) else {}
+    if not isinstance(info, dict):
+        return {}
+    info = dict(info)
+    health = info.get("health")
+    if isinstance(health, dict):
+        for key in ("ok", "fail", "backoff"):
+            if info.get(key) is None and health.get(key) is not None:
+                info[key] = health[key]
+    return info
 
 
 def _clock_line(info: dict[str, Any]) -> str:
