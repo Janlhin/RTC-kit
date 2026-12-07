@@ -4861,7 +4861,7 @@ def _today_for_tasks() -> date:
     try:
         return now_for(load_routine()).date()
     except (Validation, OSError, ValueError, TypeError):
-        return rtc_clock.now().date()
+        return rtc_clock.now().astimezone().date()
 
 
 def cmd_rebuild_ics(args: argparse.Namespace) -> int:
@@ -4884,6 +4884,7 @@ _ROUTINE_TRUTH_WRITERS = (
     cmd_enable,
     cmd_postpone,
     cmd_cancel,
+    cmd_complete,
 )
 
 
@@ -4899,7 +4900,7 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
         return
     try:
         ics_sync.sync_routine_windows_to_ics(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+    except (ics.IcsError, ics.IcsConflict, OSError, rtc_clock.ClockUnavailable) as e:
         print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
 

@@ -21,7 +21,7 @@ import json
 import os
 import tempfile
 import uuid
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -41,6 +41,7 @@ __all__ = [
     "events_path",
     "new_uid",
     "compose_local_iso",
+    "resolve_tz",
     "rrule_for_window",
     "map_window",
     "empty_envelope",
@@ -111,6 +112,19 @@ def _load_zone(tzid: str | None) -> ZoneInfo | None:
         return ZoneInfo(tzid)
     except (ZoneInfoNotFoundError, ValueError):
         return None
+
+
+def resolve_tz(routine: dict[str, Any] | None) -> tzinfo:
+    """按时刻表解析运行时区：优先 IANA 名，回退固定偏移，最后 ``+08:00``。
+
+    与 ``rtc_core.resolve_tz`` 保持同一口径，但这里不产生 NOTICES，方便
+    迁移 / ICS 投影在只读路径上复用。
+    """
+    data = routine if isinstance(routine, dict) else {}
+    zone = _load_zone(str(data.get("timezone") or "").strip() or None)
+    if zone is not None:
+        return zone
+    return _parse_offset(str(data.get("tzOffset") or DEFAULT_OFFSET))
 
 
 def _compose_template_iso(

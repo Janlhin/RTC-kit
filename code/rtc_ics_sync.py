@@ -134,6 +134,11 @@ def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[
     """影子事件 → ``.ics`` 真相层字典；已有记录保留身份与扩展字段。"""
     prior = existing or {}
     summary = ev.get("title") or ev.get("summary") or prior.get("summary")
+    # 新事件带了时区语义（IANA 名或固定偏移）就整组用新的；只有新事件完全
+    # 没带时区时才回退旧 .ics 记录，避免“旧 tzid 配新 offset”的混合时区。
+    has_event_zone = bool(ev.get("tzid") or ev.get("tzOffset"))
+    event_tzid = ev.get("tzid") if has_event_zone else prior.get("tzid")
+    event_tz_offset = ev.get("tzOffset") if has_event_zone else prior.get("tzOffset")
     out: dict[str, Any] = {
         "uid": str(ev["uid"]),
         "kind": ev.get("kind") or "once",
@@ -147,8 +152,8 @@ def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[
         "aliases": list(ev.get("aliases") or []),
         "summary": summary,
         "categories": list(prior.get("categories") or []),
-        "tzid": prior.get("tzid") or ev.get("tzid"),
-        "tzOffset": prior.get("tzOffset") or ev.get("tzOffset"),
+        "tzid": event_tzid,
+        "tzOffset": event_tz_offset,
         "dtstamp": prior.get("dtstamp") or ev.get("updatedAt") or ev.get("createdAt"),
         "unknown": list(prior.get("unknown") or []),
         "rev": prior.get("rev", 0),
@@ -160,13 +165,29 @@ def _shadow_to_ics(ev: dict[str, Any], existing: dict[str, Any] | None) -> dict[
 
 
 def sync_envelope_to_ics(workspace: Path, envelope: dict[str, Any]) -> int:
-    """事件命令落账后，把影子信封合并进 ``.ics``；返回 ``.ics`` 事件条数。"""
+    """事件命令落账后，把影子信封合并进 ``.ics``；返回 ``.ics`` 事件条数。
+
+    影子账本可能因为损坏 / 半截写入而只剩一部分事件；此时不能把 ``.ics``
+    里已有、但信封暂时没有的事件整份覆盖掉。事件写路径与窗口投影保持同一
+    口径：信封里的事件按 uid 更新，信封外的事件原样保留。
+    """
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid = {str(e["uid"]): e for e in existing}
-    merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in events.all_events(envelope)]
+    envelope_events = events.all_events(envelope)
+    envelope_uids = {str(ev["uid"]) for ev in envelope_events}
+    merged = [_shadow_to_ics(ev, by_uid.get(str(ev["uid"]))) for ev in envelope_events]
+    merged.extend(e for e in existing if str(e["uid"]) not in envelope_uids)
     ics.write_events(workspace, merged, expected_snapshot=snapshot)
     calindex.rebuild(workspace)
     return len(merged)
+
+
+def _routine_ref_day(workspace: Path, as_of: date | None) -> date:
+    """窗口投影参考日：显式传入优先；否则按时刻表时区取“今天”。"""
+    if as_of is not None:
+        return as_of
+    routine = _read_json(workspace / ROUTINE_REL)
+    return rtc_clock.now(events.resolve_tz(routine)).date()
 
 
 def _project_routine(workspace: Path, ref_day: date) -> tuple[list[dict[str, Any]], ics.CalendarSnapshot]:
@@ -273,7 +294,7 @@ def sync_routine_windows_to_ics(workspace: Path, *, as_of: date | None = None) -
     """
     if not _truth_layer_present(workspace):
         return 0
-    ref_day = as_of or rtc_clock.now().date()
+    ref_day = _routine_ref_day(workspace, as_of)
     merged, snapshot = _project_routine(workspace, ref_day)
     ics.write_events(workspace, merged, expected_snapshot=snapshot)
     calindex.rebuild(workspace)

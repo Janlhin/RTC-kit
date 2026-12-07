@@ -36,6 +36,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
 
 import rtc_calindex as calindex  # noqa: E402
+import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
@@ -299,6 +300,41 @@ class TestEventDoubleWrite(_WorkspaceCase):
         after = {p.name: p.read_bytes() for p in cal.glob("*.ics")}
         self.assertEqual(before, after)
 
+    def test_envelope_sync_keeps_ics_events_missing_from_shadow(self):
+        """P0：影子账本残缺时，不能把 .ics 里已有事件整份覆盖掉。"""
+        self.write_routine()
+        keep_uid = "cccccccc-3333-4ccc-8ccc-000000000003@rtc-kit"
+        new_uid = "dddddddd-4444-4ddd-8ddd-000000000004@rtc-kit"
+        ics.write_events(self.ws, [_event(uid=keep_uid, summary="保留我")])
+        envelope = {
+            "version": 1,
+            "events": [_event(uid=new_uid, summary="新事件")],
+            "aliases": {},
+        }
+        sync.sync_envelope_to_ics(self.ws, envelope)
+        uids = {str(e["uid"]) for e in self.ics_events()}
+        self.assertEqual(uids, {keep_uid, new_uid})
+
+    def test_shadow_to_ics_prefers_new_timezone(self):
+        """P1：改时区后，新事件时区不能继续被旧 .ics 记录覆盖。"""
+        prior = _event(uid="eeeeeeee-5555-4eee-8eee-000000000005@rtc-kit", tzid="Asia/Shanghai")
+        prior["tzOffset"] = "+08:00"
+        fresh = _event(uid=prior["uid"], tzid="America/New_York")
+        fresh["tzOffset"] = "-05:00"
+        merged = sync._shadow_to_ics(fresh, prior)
+        self.assertEqual(merged["tzid"], "America/New_York")
+        self.assertEqual(merged["tzOffset"], "-05:00")
+
+    def test_shadow_to_ics_offset_only_does_not_keep_old_tzid(self):
+        """P1：只改固定偏移时，也不能把旧 IANA tzid 拼回去。"""
+        prior = _event(uid="ffffffff-6666-4fff-8fff-000000000006@rtc-kit", tzid="Asia/Shanghai")
+        prior["tzOffset"] = "+08:00"
+        fresh = _event(uid=prior["uid"])
+        fresh["tzOffset"] = "-05:00"
+        merged = sync._shadow_to_ics(fresh, prior)
+        self.assertIsNone(merged["tzid"])
+        self.assertEqual(merged["tzOffset"], "-05:00")
+
     def test_write_failure_leaves_no_half_file_and_heals(self):
         rc, _, err, _ = self.create_once()
         self.assertEqual(rc, 0, err)
@@ -444,6 +480,57 @@ class TestWindowDoubleWrite(_WorkspaceCase):
         stored = self.ics_events()
         self.assertEqual(len(stored), 1)
         self.assertEqual(stored[0]["uid"], old_uid)
+
+    def test_complete_window_reflects_in_ics(self):
+        """P1：窗口级 complete 也要走时刻表真相同步，不能只在 alarms 里标完成。
+
+        周期窗口的 .ics 按语义不带 STATUS（定义不是 occurrence），所以用
+        one-off 窗口验证：完成后投影应变成 cancelled。
+        """
+        routine = _fixture_routine()
+        routine["alarmWindows"].append(
+            {
+                "id": "dentist",
+                "label": "看牙",
+                "start": "09:00",
+                "end": "09:30",
+                "oneOff": True,
+                "validFrom": "2026-11-30",
+                "validUntil": "2026-11-30",
+            }
+        )
+        self.write_routine(routine)
+        migrate.apply_migration_to_ics(self.ws, self.ws / "_bak")
+        before = {e["uid"]: e for e in self.ics_events()}
+        target = next(e for e in before.values() if e.get("summary") == "看牙")
+        rc, _, err = self.cli("complete", "--window", "dentist", "--now", NOW)
+        self.assertEqual(rc, 0, err)
+        stored = {e["uid"]: e for e in self.ics_events()}
+        self.assertIn(target["uid"], stored)
+        self.assertEqual(stored[target["uid"]]["status"], "cancelled")
+
+    def test_window_sync_uses_routine_date_not_utc(self):
+        """P1：UTC+8 凌晨时，窗口投影参考日必须还是本地“今天”。"""
+        self._migrate()
+        with mock.patch.dict(os.environ, {"RTC_TEST": "1"}):
+            rtc_clock.set_test_now("2026-12-08T00:30:00+08:00")
+            try:
+                with mock.patch.object(sync, "_project_routine", wraps=sync._project_routine) as spy:
+                    sync.sync_routine_windows_to_ics(self.ws)
+                self.assertEqual(spy.call_args.args[1].isoformat(), "2026-12-08")
+            finally:
+                rtc_clock.set_test_now(None)
+
+    def test_migration_plan_uses_routine_date_not_utc(self):
+        """P1：迁移 dry-run 的 as_of 也不能在 UTC+8 凌晨退回前一天。"""
+        self.write_routine()
+        with mock.patch.dict(os.environ, {"RTC_TEST": "1"}):
+            rtc_clock.set_test_now("2026-12-08T00:30:00+08:00")
+            try:
+                plan = migrate.plan_migration_to_ics(self.ws)
+            finally:
+                rtc_clock.set_test_now(None)
+        self.assertEqual(plan["as_of"], "2026-12-08")
 
 
 class TestCalindexConsistency(_WorkspaceCase):

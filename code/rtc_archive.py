@@ -480,7 +480,13 @@ def daily_backup(now: datetime) -> list[str]:
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    today = rtc_clock.now().date().isoformat()
+    try:
+        routine = core.load_routine(read_only=True)
+        now = core.now_for(routine)
+    except (core.Validation, OSError, ValueError, TypeError):
+        # 时刻表坏了也要能备份；退回本机时区取日期，至少不阻断冷备。
+        now = rtc_clock.now().astimezone()
+    today = now.date().isoformat()
     targets, keep = backup_config()
     if args.to:
         targets = [Path(p) for p in args.to]
@@ -500,7 +506,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         print(f"backup: {e}", file=sys.stderr)
     # 手动备份同样要记账：status 那一行读的就是这份记录
     zip_state = "written" if (written or existing) else ("failed" if errors else "none")
-    record_mark(today, rtc_clock.now(), len(written) + len(existing), None, errors, zip=zip_state)
+    record_mark(today, now, len(written) + len(existing), None, errors, zip=zip_state)
     if not written and not existing:
         return 3
     return 0

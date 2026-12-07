@@ -22,8 +22,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "code"))
@@ -3468,7 +3469,8 @@ class TestBrief(RtcCase):
         mark = json.loads((self.ws / "state" / ".backup-last.json").read_text(encoding="utf-8"))
         self.assertEqual(mark["written"], 1, mark)
         self.assertIsNone(mark["git"], mark)
-        self.assertEqual(date.today().isoformat(), mark["date"], mark)
+        # 备份记账按时刻表时区（Asia/Shanghai）取“今天”，不再跟宿主机/UTC 日期。
+        self.assertEqual(datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(), mark["date"], mark)
         rc, out, err = self.cli("status")
         self.assertEqual(rc, 0, err)
         self.assertIn("本地 1 处 · git 未跑", out, out)
@@ -4853,7 +4855,7 @@ class TestBackup(RtcCase):
             rc, out, err = self.cli("backup", "--to", str(target))
             self.assertEqual(rc, 0, err)
             names = sorted(p.name for p in target.glob("Hermes_RTC_Backup-*.zip"))
-            today = datetime.now().astimezone().strftime("%Y%m%d")
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
             self.assertEqual(names, [f"Hermes_RTC_Backup-{today}.zip"], out)
         finally:
             shutil.rmtree(target, ignore_errors=True)
