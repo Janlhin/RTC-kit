@@ -28,8 +28,10 @@ ipaddress / concurrent.futures / random / argparse / pathlib / datetime。
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ipaddress
 import json
+import math
 import os
 import random
 import socket
@@ -82,6 +84,7 @@ LIMIT_DEFAULTS: dict[str, Any] = {
     "perSourceRetries": 2,  # 单源额外重试次数（共 3 次尝试）
     "perSourceBudgetSec": 4.0,  # 单源总预算
     "totalBudgetSec": 8.0,  # 全部批次并发总预算
+    "allProbeBudgetSec": 60.0,  # clock --all 全量探测总预算（诊断用，允许多打一会儿）
     "maxIpsPerHost": 3,  # 每个域名最多试几个 IP
     "restartDriftSec": 60.0,  # monotonic 与墙钟推进差超过这个值视为重启
     "probeBatchSize": 16,  # 每轮默认探一批的源数
@@ -180,6 +183,39 @@ def _config_path() -> Path:
     return packaged if packaged.exists() else local
 
 
+def _coerce_limit(key: str, value: Any) -> Any | None:
+    """校验 rules/ntp.json 里的 limits 值；类型或范围不对返回 None，保留默认。"""
+    int_min = {
+        "minQuorum": 1,
+        "minRegions": 1,
+        "perSourceRetries": 0,
+        "probeBatchSize": 1,
+        "maxBatches": 1,
+        "maxIpsPerHost": 1,
+    }
+    float_min = {
+        "cacheTtlSec": 0.0,
+        "maxStaleSec": 0.0,
+        "maxSpreadSec": 0.0,
+        "perSourceTimeoutSec": 0.01,
+        "perSourceBudgetSec": 0.01,
+        "totalBudgetSec": 0.01,
+        "allProbeBudgetSec": 1.0,
+        "restartDriftSec": 0.01,
+    }
+    if key in int_min:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= int_min[key]:
+            return value
+        return None
+    if key in float_min:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            number = float(value)
+            if math.isfinite(number) and number >= float_min[key]:
+                return number
+        return None
+    return None
+
+
 def _load_config() -> None:
     """读 rules/ntp.json；文件缺失或损坏时退回内置默认，不抛栈。"""
     global _SOURCES, _LIMITS, _SOURCE_ADDRESS
@@ -196,12 +232,14 @@ def _load_config() -> None:
     if isinstance(limits, dict):
         for key, value in limits.items():
             if key in _LIMITS:
-                _LIMITS[key] = value
+                coerced = _coerce_limit(str(key), value)
+                if coerced is not None:
+                    _LIMITS[key] = coerced
     batch = raw.get("probeBatchSize")
-    if isinstance(batch, int):
+    if isinstance(batch, int) and not isinstance(batch, bool) and batch >= 1:
         _LIMITS["probeBatchSize"] = batch
     batches = raw.get("maxBatches")
-    if isinstance(batches, int):
+    if isinstance(batches, int) and not isinstance(batches, bool) and batches >= 1:
         _LIMITS["maxBatches"] = batches
     sources = raw.get("sources")
     if isinstance(sources, list) and sources:
@@ -229,26 +267,40 @@ def _wall() -> float:
     return time.time()
 
 
+def _anchor_time(cache: dict[str, Any], elapsed: float) -> datetime:
+    anchor = datetime.fromisoformat(str(cache["anchorUtc"]))
+    return anchor.astimezone(UTC) + timedelta(seconds=elapsed)
+
+
 def _now_utc() -> datetime:
     if _TEST_NOW is not None:
         return _TEST_NOW.astimezone(UTC)
     cache = _read_cache()
     if cache is not None and not _restarted(cache):
-        elapsed = _mono() - float(cache["anchorMonotonic"])
-        if 0.0 <= elapsed <= float(_LIMITS["maxStaleSec"]):
-            anchor = datetime.fromisoformat(str(cache["anchorUtc"]))
-            return anchor.astimezone(UTC) + timedelta(seconds=elapsed)
+        window = _cache_window(cache)
+        if window["state"] == "fresh":
+            return _anchor_time(cache, window["elapsed"])
+        if window["state"] == "stale":
+            # TTL 已过但还在 maxStale 内：先尝试对齐一轮；网络失败才继续用旧锚点。
+            with contextlib.suppress(ClockUnavailable):
+                sync(force=False)
+            refreshed = _read_cache()
+            if refreshed is not None and not _restarted(refreshed):
+                refreshed_window = _cache_window(refreshed)
+                if refreshed_window["state"] in ("fresh", "stale"):
+                    return _anchor_time(refreshed, refreshed_window["elapsed"])
+            raise ClockUnavailable("NTP 对齐失败，缓存也已超出 maxStaleSec")
     # 测试环境：从没对齐过（无缓存）时不许打网络，用系统时间兜底，保证用例离线；
     # 已有缓存但过期仍然失败关闭，语义不变。生产路径没有 RTC_TEST，不受影响。
     if cache is None and os.environ.get("RTC_TEST") == "1":
         return datetime.now(UTC)
-    # 缓存不可用：尝试一轮网络对齐；失败由 sync 抛 ClockUnavailable。
+    # 缓存缺失 / 已过期：尝试一轮网络对齐；失败由 sync 抛 ClockUnavailable。
     sync(force=False)
     cache = _read_cache()
     if cache is not None and not _restarted(cache):
-        elapsed = _mono() - float(cache["anchorMonotonic"])
-        anchor = datetime.fromisoformat(str(cache["anchorUtc"]))
-        return anchor.astimezone(UTC) + timedelta(seconds=elapsed)
+        window = _cache_window(cache)
+        if window["state"] in ("fresh", "stale"):
+            return _anchor_time(cache, window["elapsed"])
     raise ClockUnavailable("没有可用的外部 NTP 锚点，缓存也不在有效期内")
 
 
@@ -283,7 +335,11 @@ def _doh_query(endpoint: str, host: str) -> list[str]:
     for entry in answer:
         if not isinstance(entry, dict):
             continue
-        if int(entry.get("type", 0)) != 1:
+        try:
+            record_type = int(entry.get("type", 0))
+        except (TypeError, ValueError):
+            continue
+        if record_type != 1:
             continue
         data = entry.get("data")
         if isinstance(data, str) and _is_usable_remote(data):
@@ -306,7 +362,7 @@ def resolve_ips(host: str) -> list[str]:
     for endpoint in _DOH_ENDPOINTS:
         try:
             ips = _doh_query(endpoint, host)
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        except (urllib.error.URLError, TimeoutError, ValueError, TypeError, OSError):
             ips = []
         if ips:
             break
@@ -527,11 +583,15 @@ def _read_health() -> dict[str, Any]:
 def _write_health(health: dict[str, Any]) -> None:
     if not _persist_enabled():
         return
-    path = _health_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(health, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        path = _health_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(health, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        # 健康台账写不进去不能反过来让时钟不可用；下一轮还有机会重写。
+        return
 
 
 def _backoff_delay(fail_count: int) -> float:
@@ -636,14 +696,20 @@ def _select_batch(
     return chosen
 
 
-def _query_batch(batch: list[dict[str, Any]], health: dict[str, Any]) -> list[dict[str, Any]]:
+def _query_batch(
+    batch: list[dict[str, Any]],
+    health: dict[str, Any],
+    *,
+    total_budget: float | None = None,
+) -> list[dict[str, Any]]:
     if not batch:
         return []
+    budget = float(_LIMITS["totalBudgetSec"] if total_budget is None else total_budget)
     samples: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=min(10, len(batch))) as pool:
         futures = {pool.submit(_query_source, src): src for src in batch}
         try:
-            for future in as_completed(futures, timeout=float(_LIMITS["totalBudgetSec"])):
+            for future in as_completed(futures, timeout=budget):
                 source = futures[future]
                 try:
                     sample = future.result()
@@ -653,11 +719,10 @@ def _query_batch(batch: list[dict[str, Any]], health: dict[str, Any]) -> list[di
                 if sample is not None:
                     samples.append(sample)
         except FuturesTimeoutError:
+            # 超时只取消还没跑完的，不把“没来得及探”误记成失败；否则
+            # `clock --all` 一次诊断就会把一批健康源打进退避。
             for future in futures:
                 future.cancel()
-            for future, source in futures.items():
-                if not future.done():
-                    _record_result(health, source, None)
     return samples
 
 
@@ -665,9 +730,18 @@ def _query_batch(batch: list[dict[str, Any]], health: dict[str, Any]) -> list[di
 
 
 def _quorum_met(samples: list[dict[str, Any]]) -> bool:
-    ips = {str(s["ip"]) for s in samples}
-    regions = {str(s["region"]) for s in samples}
-    return len(ips) >= int(_LIMITS["minQuorum"]) and len(regions) >= int(_LIMITS["minRegions"])
+    """过早停保护：按 ``_arbitrate`` 真正会采纳的样本判断，而不是原始样本。
+
+    原始样本里可能包含被中位数剔除的离群值；只看原始 IP/region 数会在
+    “够 3 个但剔完只剩 2 个”时提前 break，最后仲裁仍然失败。
+    """
+    try:
+        result = _arbitrate(samples)
+    except ClockUnavailable:
+        return False
+    return int(result["quorum"]) >= int(_LIMITS["minQuorum"]) and len(result["regions"]) >= int(
+        _LIMITS["minRegions"]
+    )
 
 
 def _arbitrate(samples: list[dict[str, Any]]) -> dict[str, Any]:
@@ -757,7 +831,7 @@ def _write_cache(result: dict[str, Any]) -> None:
         "offset": result["offset"],
         "sourceIp": result["sourceIp"],
         "serverIp": result["serverIp"],
-        "syncedAt": datetime.now(UTC).isoformat(),
+        "syncedAt": result["anchorUtc"],
         "regions": result["regions"],
         "quorum": result["quorum"],
         "samples": [
@@ -776,11 +850,15 @@ def _write_cache(result: dict[str, Any]) -> None:
     _CACHE = payload
     if not _persist_enabled():
         return
-    path = _cache_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        path = _cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        # 内存里已经有本轮锚点，进程内读数不受影响；磁盘缓存下一轮再写。
+        return
 
 
 def _cache_window(cache: dict[str, Any]) -> dict[str, Any]:
@@ -823,7 +901,8 @@ def sync(*, force: bool = False, all_probe: bool = False) -> dict[str, Any]:
         if not batch:
             break
         selected.update(str(s["host"]) for s in batch)
-        all_samples.extend(_query_batch(batch, health))
+        batch_budget = float(_LIMITS["allProbeBudgetSec"]) if all_probe else None
+        all_samples.extend(_query_batch(batch, health, total_budget=batch_budget))
         batches += 1
         health["cursor"] = len(selected) % max(len(_SOURCES), 1)
         if _quorum_met(all_samples):
@@ -973,6 +1052,12 @@ def cmd_clock(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         else:
             print(f"clock: 可信时间不可用（{exc}）", file=sys.stderr)
+        return 3
+    except OSError as exc:
+        if want_json:
+            print(json.dumps({"ok": False, "error": f"状态写不进去：{exc}"}, ensure_ascii=False, indent=2))
+        else:
+            print(f"clock: 状态写不进去（{exc}）", file=sys.stderr)
         return 3
 
     if want_json:

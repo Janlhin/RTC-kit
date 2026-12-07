@@ -112,7 +112,9 @@ Windows 上 `IP_UNICAST_IF` 套接字选项直接报 `WinError 10014`（参数�
   不继续打后面的批。
 - 选批顺序：先选到期该重试的源（`nextRetryAt <= now`）→ 再按 `lastProbeAt`
   最久未探排序 → 保证每个有可用源的 region 至少进 1 个 → 其余按 cursor 轮询补满。
-- `clock --all` 才全量探 80 个，纯诊断用。
+- `clock --all` 才全量探 80 个，纯诊断用；全量批次用独立的
+  `allProbeBudgetSec=60`（默认），不再套 8 秒常规总预算，避免大批源被硬截断。
+  超时只取消没跑完的探测，不把未完成的源记成失败、推进退避。
 
 ### 健康台账 `state/ntp-health.json`
 
@@ -146,9 +148,12 @@ lastOffset, lastRtt, lastStratum, lastIp}}}`。
 - `cacheTtlSec=60`：新鲜期内读数不打网络，直接用锚点 + monotonic 推进。
 - `maxStaleSec=300`：NTP 暂时失败时，上次成功的外部锚点最多再撑 300s；
   超过这个窗口还没对齐，失败关闭。
+- **TTL 与 maxStale 之间**：缓存超过 `cacheTtlSec` 但仍在 `maxStaleSec` 内时，
+  `now()` 会先尝试一轮 `sync(force=False)`；对齐成功就用新锚点，网络失败才继续
+  用旧锚点推进。不会在 60~300s 区间里一直拿旧锚点装新鲜。
 - **重启识别**：monotonic 回退，或 monotonic 推进与墙钟推进差超过 60s，视为重启，
   旧缓存作废并重查。
-- `now()` 不会每调一次就探网；只有缓存缺失 / 过期、且确实需要读数时才对齐一轮。
+- `now()` 不会每调一次就探网；新鲜期内直接读缓存，过期才对齐一轮。
 
 ## 9. 诊断用法
 
@@ -178,7 +183,15 @@ clock --all
 | 缓存一直 stale | 查是否被误判重启（monotonic / bootTime 跳变）；可删除 `state/ntp-cache.json` 强制重查 |
 | 某域名时通时不通 | 同域多 IP 个别超时属正常，模块会换 IP；连续失败才进退避 |
 
-## 11. 代码与文件边界
+## 11. 残余风险：UDP SNTP 没有 NTS
+
+当前实现是标准 UDP SNTP（端口 123），**没有 NTS（Network Time Security）**。
+它能靠多源、跨 region、中位数剔除离群来抵抗普通投毒 / 单源跑偏，但抗不了
+有能力的路径攻击者（能持续拦截并伪造足够多路径的响应）。这次代码修复不改
+协议栈；需要抗路径攻击时，应另开专项评估 NTS 或上游可信时间源，不要误以为
+现有 quorum 能提供密码学保证。
+
+## 12. 代码与文件边界
 
 | 文件 | 职责 |
 |---|---|

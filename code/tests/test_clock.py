@@ -223,6 +223,14 @@ class TestArbitration(ClockCase):
         self.assertNotIn("x.ntp", adopted_hosts)
         self.assertLess(abs(result["offset"]), 1.0)
 
+    def test_quorum_met_uses_adopted_samples_not_raw(self) -> None:
+        """P2：3 个原始样本里 1 个离群，剔除后只剩 2 个，不能提前停。"""
+        samples = self.make_synth_pool(2)
+        samples["bad.ntp"] = _synth("bad.ntp", "europe", "203.0.113.99", offset=5.0)
+        raw = list(samples.values())
+        self.assertFalse(rtc._quorum_met(raw))  # type: ignore[arg-type]
+        self.assertGreaterEqual(len({str(s["ip"]) for s in raw}), 3)
+
     def test_quorum_insufficient_fails_closed(self) -> None:
         samples = self.make_synth_pool(2)
         self.install_synth_query(samples)
@@ -401,6 +409,23 @@ class TestProbeCounts(ClockCase):
         rtc.sync(all_probe=True)
         self.assertEqual(len(called), 20)
 
+    def test_batch_timeout_does_not_mark_unfinished_sources_failed(self) -> None:
+        """P2：clock --all 超时不能把“没来得及探”的源记成失败。"""
+        rtc._SOURCES = [{"host": "h1", "region": "mainland"}, {"host": "h2", "region": "europe"}]
+        health = rtc._read_health()
+
+        def slow(_source: dict[str, object]) -> None:
+            time.sleep(0.2)
+            return None
+
+        rtc._query_source = slow  # type: ignore[assignment]
+        rtc._query_batch(
+            [{"host": "h1", "region": "mainland"}, {"host": "h2", "region": "europe"}],
+            health,
+            total_budget=0.01,
+        )
+        self.assertEqual(health["servers"], {})
+
 
 class TestCache(ClockCase):
     def test_fresh_cache_does_not_hit_network(self) -> None:
@@ -415,6 +440,26 @@ class TestCache(ClockCase):
         result = rtc.sync(force=False)
         self.assertEqual(result["source"], "cache")
         self.assertIsNotNone(rtc.utcnow().tzinfo)
+
+    def test_stale_cache_tries_sync_before_serving(self) -> None:
+        """P2：超过 cacheTtlSec 但还在 maxStale 内，now() 要先尝试对齐。"""
+        samples = self.make_synth_pool(4)
+        self.install_synth_query(samples)
+        rtc.sync()
+        cache = rtc._read_cache()
+        assert cache is not None
+        rtc._mono = lambda: float(cache["anchorMonotonic"]) + 10
+        rtc._LIMITS["cacheTtlSec"] = 0
+        rtc._LIMITS["maxStaleSec"] = 300
+        called: list[str] = []
+
+        def offline(source: dict[str, object]) -> None:
+            called.append(str(source["host"]))
+            return None
+
+        rtc._query_source = offline  # type: ignore[assignment]
+        self.assertIsNotNone(rtc.utcnow())
+        self.assertTrue(called, "缓存 stale 时应先尝试 NTP，而不是直接拿旧锚点")
 
     def test_stale_cache_served_within_max_stale(self) -> None:
         samples = self.make_synth_pool(4)
@@ -673,6 +718,25 @@ class TestCoverageExtras(ClockCase):
         self.assertEqual(rtc._LIMITS["maxBatches"], 2)
         self.assertEqual(rtc._LIMITS["cacheTtlSec"], 12)
         self.assertEqual(len(rtc._SOURCES), 1)
+
+    def test_bad_limit_types_fall_back_to_defaults(self) -> None:
+        """P2：limits 里写 null / bool / 字符串不能把时钟在 float() 上炸掉。"""
+        custom = {
+            "version": 1,
+            "limits": {
+                "cacheTtlSec": None,
+                "minQuorum": "three",
+                "maxSpreadSec": True,
+                "probeBatchSize": -1,
+            },
+            "sources": [{"host": "only.ntp", "region": "mainland"}],
+        }
+        (self.ws / "rules" / "ntp.json").write_text(json.dumps(custom, ensure_ascii=False), encoding="utf-8")
+        rtc.set_workspace(self.ws)
+        self.assertEqual(rtc._LIMITS["cacheTtlSec"], rtc.LIMIT_DEFAULTS["cacheTtlSec"])
+        self.assertEqual(rtc._LIMITS["minQuorum"], rtc.LIMIT_DEFAULTS["minQuorum"])
+        self.assertEqual(rtc._LIMITS["maxSpreadSec"], rtc.LIMIT_DEFAULTS["maxSpreadSec"])
+        self.assertEqual(rtc._LIMITS["probeBatchSize"], rtc.LIMIT_DEFAULTS["probeBatchSize"])
 
     def test_health_stats_buckets(self) -> None:
         now = rtc._wall()
