@@ -428,6 +428,7 @@ def _exchange(
                 "region": region,
                 "ip": ip,
                 "bound": bound,
+                "sourceAddr": source_ip if bound else None,
                 "stratum": parsed["stratum"],
                 "refid": parsed["refid"],
                 "offset": offset,
@@ -675,13 +676,15 @@ def _arbitrate(samples: list[dict[str, Any]]) -> dict[str, Any]:
     final_offset = statistics.median(float(s["offset"]) for s in adopted)
     corrected = statistics.median(float(s["corrected"]) for s in adopted)
     best = min(adopted, key=lambda s: float(s["rtt"]))
+    local_addr = best.get("sourceAddr")
     anchor = datetime.fromtimestamp(corrected, tz=UTC)
     return {
         "source": "ntp",
         "offset": final_offset,
         "quorum": quorum,
         "regions": regions,
-        "sourceIp": best["ip"],
+        "sourceIp": local_addr if local_addr else "default",
+        "serverIp": best["ip"],
         "samples": adopted,
         "anchorUtc": anchor.isoformat(),
         "anchorMonotonic": _mono(),
@@ -730,6 +733,7 @@ def _write_cache(result: dict[str, Any]) -> None:
         "bootTime": result["bootTime"],
         "offset": result["offset"],
         "sourceIp": result["sourceIp"],
+        "serverIp": result["serverIp"],
         "syncedAt": datetime.now(UTC).isoformat(),
         "regions": result["regions"],
         "quorum": result["quorum"],
@@ -831,6 +835,7 @@ def _result_from_cache(
             "quorum": 0,
             "regions": [],
             "sourceIp": None,
+            "serverIp": None,
             "cache": True,
             "health": {"ok": 0, "fail": 0, "backoff": 0, "total": 0},
         }
@@ -843,6 +848,7 @@ def _result_from_cache(
         "quorum": cache.get("quorum", len(samples)),
         "regions": cache.get("regions", []),
         "sourceIp": cache.get("sourceIp"),
+        "serverIp": cache.get("serverIp"),
         "cache": route == "cache",
         "syncedAt": cache.get("syncedAt"),
         "staleSec": round(window["elapsed"], 3),
@@ -852,15 +858,23 @@ def _result_from_cache(
 
 
 def state_info() -> dict[str, Any]:
-    """给 status / now 展示：source / offset / sourceIp / syncedAt / staleSec。"""
+    """展示：source / offset / sourceIp（本地绑定）/ serverIp（对端）/ syncedAt / staleSec。"""
     cache = _read_cache()
     if cache is None:
-        return {"source": "none", "offset": None, "sourceIp": None, "syncedAt": None, "staleSec": None}
+        return {
+            "source": "none",
+            "offset": None,
+            "sourceIp": None,
+            "serverIp": None,
+            "syncedAt": None,
+            "staleSec": None,
+        }
     window = _cache_window(cache)
     return {
         "source": _LAST_ROUTE or ("cache" if window["state"] == "fresh" else "ntp"),
         "offset": cache.get("offset"),
         "sourceIp": cache.get("sourceIp"),
+        "serverIp": cache.get("serverIp"),
         "syncedAt": cache.get("syncedAt"),
         "staleSec": round(window["elapsed"], 3),
     }
@@ -908,7 +922,8 @@ def _render_text(result: dict[str, Any]) -> list[str]:
             f"{str(sample.get('refid')):<10} {offset:>+10.3f} {rtt_ms:>7.1f}ms  ✓"
         )
     lines.append("")
-    lines.append(f"sourceIp : {result.get('sourceIp')}")
+    lines.append(f"sourceIp : {result.get('sourceIp')}  （本地绑定源地址；default 表示走默认路由）")
+    lines.append(f"serverIp : {result.get('serverIp')}  （被采用样本的对端 NTP 地址）")
     lines.append(f"quorum   : {result.get('quorum')}")
     lines.append(f"regions  : {', '.join(str(r) for r in (result.get('regions') or []))}")
     summary_offset = result.get("offset")

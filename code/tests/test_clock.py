@@ -93,12 +93,21 @@ class FakeNtp:
         self.thread.join(timeout=1)
 
 
-def _synth(host: str, region: str, ip: str, *, offset: float = 0.0, rtt: float = 0.01) -> dict[str, object]:
+def _synth(
+    host: str,
+    region: str,
+    ip: str,
+    *,
+    offset: float = 0.0,
+    rtt: float = 0.01,
+    source_addr: str | None = None,
+) -> dict[str, object]:
     return {
         "host": host,
         "region": region,
         "ip": ip,
-        "bound": False,
+        "bound": source_addr is not None,
+        "sourceAddr": source_addr,
         "stratum": 2,
         "refid": "00000000",
         "offset": offset,
@@ -169,13 +178,19 @@ class ClockCase(unittest.TestCase):
         rtc._query_source = fake_query  # type: ignore[assignment]
         return called
 
-    def make_synth_pool(self, n: int, *, good: bool = True) -> dict[str, dict[str, object]]:
+    def make_synth_pool(
+        self,
+        n: int,
+        *,
+        good: bool = True,
+        source_addr: str | None = None,
+    ) -> dict[str, dict[str, object]]:
         samples: dict[str, dict[str, object]] = {}
         for i in range(n):
             host = f"ntp{i}.example"
             region = REGIONS[i % len(REGIONS)]
             offset = 0.0 if good else 5.0
-            samples[host] = _synth(host, region, f"203.0.113.{i + 1}", offset=offset)
+            samples[host] = _synth(host, region, f"203.0.113.{i + 1}", offset=offset, source_addr=source_addr)
         return samples
 
 
@@ -448,6 +463,7 @@ class TestCache(ClockCase):
             "offset",
             "samples",
             "sourceIp",
+            "serverIp",
             "syncedAt",
         ):
             self.assertIn(field, payload)
@@ -459,7 +475,53 @@ class TestSourceAddress(ClockCase):
         rtc._pick_source_ip = lambda: "203.0.113.10"
         sample = rtc._exchange("a.ntp", "mainland", "127.0.0.1", "203.0.113.10")
         self.assertFalse(sample["bound"])
+        self.assertIsNone(sample["sourceAddr"])
         self.assertEqual(sample["stratum"], 2)
+
+    def test_loopback_bind_succeeds_and_records_local_addr(self) -> None:
+        self.wire_fake_servers([("b.ntp", "mainland", {})])
+        sample = rtc._exchange("b.ntp", "mainland", "127.0.0.1", "127.0.0.1")
+        self.assertTrue(sample["bound"])
+        self.assertEqual(sample["sourceAddr"], "127.0.0.1")
+
+
+class TestSourceIpSemantics(ClockCase):
+    def test_bound_sample_reports_local_addr_and_server_ip(self) -> None:
+        samples = self.make_synth_pool(4, source_addr="192.168.124.2")
+        self.install_synth_query(samples)
+        result = rtc.sync()
+        self.assertEqual(result["sourceIp"], "192.168.124.2")
+        self.assertIsNotNone(result["serverIp"])
+        self.assertNotEqual(result["sourceIp"], result["serverIp"])
+        self.assertIn(result["serverIp"], [str(s["ip"]) for s in result["samples"]])
+
+    def test_default_route_sample_marks_source_ip_default(self) -> None:
+        samples = self.make_synth_pool(4, source_addr=None)
+        self.install_synth_query(samples)
+        result = rtc.sync()
+        self.assertEqual(result["sourceIp"], "default")
+        self.assertIsNotNone(result["serverIp"])
+
+    def test_old_cache_without_server_ip_tolerated(self) -> None:
+        samples = self.make_synth_pool(4, source_addr="192.168.124.2")
+        self.install_synth_query(samples)
+        rtc.sync()
+        cache_path = self.ws / "state" / "ntp-cache.json"
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        del raw["serverIp"]
+        cache_path.write_text(json.dumps(raw), encoding="utf-8")
+        rtc._CACHE = None
+        result = rtc.sync()  # 新鲜缓存直接返回，不打网
+        self.assertIsNone(result["serverIp"])
+        self.assertEqual(result["sourceIp"], "192.168.124.2")
+
+    def test_state_info_exposes_both_addresses(self) -> None:
+        samples = self.make_synth_pool(4, source_addr="192.168.124.2")
+        self.install_synth_query(samples)
+        rtc.sync()
+        info = rtc.state_info()
+        self.assertEqual(info["sourceIp"], "192.168.124.2")
+        self.assertIsNotNone(info["serverIp"])
 
 
 class TestTimezones(ClockCase):
@@ -566,6 +628,7 @@ class TestCoverageExtras(ClockCase):
         self.assertEqual(rc, 0)
         out = buf.getvalue()
         self.assertIn("sourceIp", out)
+        self.assertIn("serverIp", out)
         self.assertIn("quorum", out)
         self.assertIn("health", out)
         self.assertIn("mainland", out)
@@ -579,6 +642,7 @@ class TestCoverageExtras(ClockCase):
         self.assertIn(info["source"], ("ntp", "cache"))
         self.assertIsNotNone(info["offset"])
         self.assertIsNotNone(info["sourceIp"])
+        self.assertIsNotNone(info["serverIp"])
         self.assertIsNotNone(info["syncedAt"])
         self.assertIsNotNone(info["staleSec"])
 

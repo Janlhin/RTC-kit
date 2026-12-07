@@ -137,7 +137,11 @@ lastOffset, lastRtt, lastStratum, lastIp}}}`。
 ## 8. 缓存语义
 
 缓存文件 `state/ntp-cache.json` 字段：`anchorUtc`、`anchorMonotonic`、`bootTime`、
-`offset`、`samples`、`sourceIp`、`syncedAt`。
+`offset`、`samples`、`sourceIp`、`serverIp`、`syncedAt`。
+
+- `sourceIp`：**本次采用样本的本地绑定源地址**（本机出口网卡 IP）；若该样本走默认路由、
+  没有绑定物理地址，记为 `"default"`，不会留空字符串。
+- `serverIp`：被采用样本的对端 NTP 服务器 IP。老缓存没有 `serverIp` 字段时按缺失容错读取。
 
 - `cacheTtlSec=60`：新鲜期内读数不打网络，直接用锚点 + monotonic 推进。
 - `maxStaleSec=300`：NTP 暂时失败时，上次成功的外部锚点最多再撑 300s；
@@ -159,9 +163,9 @@ clock --all
 ```
 
 - 文本模式：逐源一行 `region / ip / stratum / refid / offset / rtt / 是否采用`，
-  末尾汇总 `sourceIp`、`quorum`、`regions`、`offset`、`cache` 状态与
-  `health`（ok / fail / backoff 计数）。
-- `--json`：本批逐源样本 + 健康统计 + quorum + offset + cache 状态。
+  末尾汇总 `sourceIp`（本地绑定源地址）、`serverIp`（对端地址）、`quorum`、`regions`、
+  `offset`、`cache` 状态与 `health`（ok / fail / backoff 计数）。
+- `--json`：本批逐源样本 + 健康统计 + quorum + offset + `sourceIp` / `serverIp` + cache 状态。
 - 退出码：`0` 成功；`3` NTP 不可用（仲裁失败且缓存不在可用窗口）。
 
 ## 10. 排障
