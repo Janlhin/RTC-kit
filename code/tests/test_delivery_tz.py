@@ -162,6 +162,15 @@ class DeliveryRecordAtCase(_Workspace):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.log_rows()[0]["at"], "2026-12-05T07:00:00+08:00")
 
+    def test_explicit_offset_does_not_require_routine(self):
+        """时刻表坏了也要能记回执：显式偏移不依赖工作区时区。"""
+        (self.ws / "rules" / "routines.json").unlink()
+        rc, out, err = self.cli(
+            "delivery-record", "--target", "wx", "--result", "ok", "--at", "2026-12-05T07:00:00+08:00"
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.log_rows()[0]["at"], "2026-12-05T07:00:00+08:00")
+
 
 class RtcNowCase(_Workspace):
     """RTC_NOW 三入口同口径：正常值同日期，非法值都退 3。"""

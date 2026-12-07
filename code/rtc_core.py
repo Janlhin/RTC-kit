@@ -1938,9 +1938,17 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
         return 3
     # at 的偏移必须与 due 同源：--at 没带偏移时按工作区时区解释（#181），
     # 否则回执落在别的日期/偏移上，delivery 与 due 对不上账。
-    routine = load_routine()
-    tz = resolve_tz(routine)
-    at = parse_iso(args.at, tz) if args.at else now_for(routine)
+    # 显式带偏移的 --at 不需要读时刻表：时刻表坏了也必须能记回执，不能因为
+    # 一次配置故障把「已经发出去的消息」记成没发。
+    if args.at:
+        try:
+            at = datetime.fromisoformat(args.at)
+        except ValueError as exc:
+            raise Validation(f"无效的 ISO 8601 时刻：{args.at!r}（{exc}）") from exc
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=resolve_tz(load_routine()))
+    else:
+        at = now_for(load_routine())
     record_delivery(args.window or "-", args.target, args.result, args.error, at)
     print(f"delivery-record: 已记 {at.isoformat()} {args.result}")
     return 0
