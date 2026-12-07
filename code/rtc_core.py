@@ -5293,6 +5293,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.workspace:
             set_workspace(Path(args.workspace))
+        else:
+            # 时钟的缓存/健康文件必须跟着 core 的工作区走，不能落在进程 cwd。
+            set_workspace(WORKSPACE)
         if getattr(args, "now", None) is not None and not _fake_time_allowed(args):
             print(
                 "拒绝使用伪造时间：--now 仅在 RTC_TEST=1 或显式 --allow-fake-time 时可用",

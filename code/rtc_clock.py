@@ -128,7 +128,10 @@ __all__ = [
 
 # ---------------------------------------------------------------- 工作区与配置
 
-_WORKSPACE = Path(os.environ.get("RTC_WORKSPACE") or Path.cwd())
+# 未显式设定工作区前，只读不写：缓存与健康文件绝不落在进程 cwd。
+# （踩过：安装器在 import 期就调了 now()，结果把 state/ 写进了仓库根目录。）
+_ENV_WORKSPACE = os.environ.get("RTC_WORKSPACE")
+_WORKSPACE: Path | None = Path(_ENV_WORKSPACE) if _ENV_WORKSPACE else None
 _SOURCES: list[dict[str, Any]] = []
 _LIMITS: dict[str, Any] = dict(LIMIT_DEFAULTS)
 _SOURCE_ADDRESS: str = "auto"
@@ -151,16 +154,26 @@ def set_workspace(path: Path) -> None:
     _load_config()
 
 
+def _ws() -> Path:
+    """当前工作区；未设定时只用 cwd 当只读落点，不写盘。"""
+    return _WORKSPACE if _WORKSPACE is not None else Path.cwd()
+
+
+def _persist_enabled() -> bool:
+    """只有显式设过工作区才允许写缓存/健康文件。"""
+    return _WORKSPACE is not None
+
+
 def _cache_path() -> Path:
-    return _WORKSPACE / "state" / "ntp-cache.json"
+    return _ws() / "state" / "ntp-cache.json"
 
 
 def _health_path() -> Path:
-    return _WORKSPACE / "state" / "ntp-health.json"
+    return _ws() / "state" / "ntp-health.json"
 
 
 def _config_path() -> Path:
-    local = _WORKSPACE / "rules" / "ntp.json"
+    local = _ws() / "rules" / "ntp.json"
     if local.exists():
         return local
     packaged = Path(__file__).resolve().parent.parent / "rules" / "ntp.json"
@@ -492,6 +505,8 @@ def _health_entry() -> dict[str, Any]:
 
 def _read_health() -> dict[str, Any]:
     """读健康文件；缺失 / 损坏 / 结构不对都退回空台账，不抛栈。"""
+    if not _persist_enabled():
+        return {"cursor": 0, "servers": {}}
     try:
         raw = json.loads(_health_path().read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, OSError):
@@ -506,6 +521,8 @@ def _read_health() -> dict[str, Any]:
 
 
 def _write_health(health: dict[str, Any]) -> None:
+    if not _persist_enabled():
+        return
     path = _health_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -700,6 +717,8 @@ def _read_cache() -> dict[str, Any] | None:
     global _CACHE
     if _CACHE is not None:
         return _CACHE
+    if not _persist_enabled():
+        return None
     try:
         raw = json.loads(_cache_path().read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, OSError):
@@ -750,12 +769,14 @@ def _write_cache(result: dict[str, Any]) -> None:
             for s in result["samples"]
         ],
     }
+    _CACHE = payload
+    if not _persist_enabled():
+        return
     path = _cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
-    _CACHE = payload
 
 
 def _cache_window(cache: dict[str, Any]) -> dict[str, Any]:

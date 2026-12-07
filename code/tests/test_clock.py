@@ -704,5 +704,45 @@ class TestCoverageExtras(ClockCase):
         self.assertEqual(result["health"]["total"], 0)
 
 
+class TestNoWorkspacePollution(unittest.TestCase):
+    """没设工作区时（安装器 import 期就会调 now）绝不能在进程 cwd 里写 state。
+
+    踩过：install.py 的子进程在 main() 设工作区之前就调了 now()，
+    结果仓库根目录多出一个 state/，根目录白名单门禁才红。
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cwd = Path(self._tmp.name)
+        self._old_cwd = Path.cwd()
+        os.chdir(self.cwd)
+        self._prev_ws = rtc._WORKSPACE
+        self._prev_cache = rtc._CACHE
+        rtc._WORKSPACE = None
+        rtc._CACHE = None
+
+        def restore() -> None:
+            rtc._WORKSPACE = self._prev_ws
+            rtc._CACHE = self._prev_cache
+            os.chdir(self._old_cwd)
+
+        self.addCleanup(restore)
+
+    def test_unset_workspace_is_read_only(self) -> None:
+        self.assertFalse(rtc._persist_enabled())
+        self.assertIsNone(rtc._read_cache())
+        self.assertEqual(rtc._read_health(), {"cursor": 0, "servers": {}})
+        rtc._write_health({"cursor": 0, "servers": {}})
+        self.assertFalse((self.cwd / "state").exists())
+
+    def test_set_workspace_turns_persistence_on(self) -> None:
+        rtc.set_workspace(self.cwd)
+        self.addCleanup(rtc._load_config)
+        self.assertTrue(rtc._persist_enabled())
+        rtc._write_health({"cursor": 0, "servers": {}})
+        self.assertTrue((self.cwd / "state" / "ntp-health.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
