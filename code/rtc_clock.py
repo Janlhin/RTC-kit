@@ -238,6 +238,10 @@ def _now_utc() -> datetime:
         if 0.0 <= elapsed <= float(_LIMITS["maxStaleSec"]):
             anchor = datetime.fromisoformat(str(cache["anchorUtc"]))
             return anchor.astimezone(UTC) + timedelta(seconds=elapsed)
+    # 测试环境：没有锚点也不许打网络，直接用系统时间兜底，保证用例完全离线。
+    # 生产路径不受影响——RTC_TEST 只在测试进程里出现。
+    if os.environ.get("RTC_TEST") == "1":
+        return datetime.now(UTC)
     # 缓存不可用：尝试一轮网络对齐；失败由 sync 抛 ClockUnavailable。
     sync(force=False)
     cache = _read_cache()
