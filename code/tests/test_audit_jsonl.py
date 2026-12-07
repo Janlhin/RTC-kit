@@ -121,7 +121,7 @@ class AuditWriterCase(unittest.TestCase):
         self.assertEqual(self.read_lines(), [])
 
     def test_concurrent_multiprocess_append_no_torn_lines(self):
-        env = dict(os.environ, RTC_WORKSPACE=str(self.ws), PYTHONIOENCODING="utf-8")
+        env = dict(os.environ, RTC_TEST="1", RTC_WORKSPACE=str(self.ws), PYTHONIOENCODING="utf-8")
         procs = []
         code_dir = str(REPO / "code")
         for proc_idx in range(CONCURRENCY_PROCS):
@@ -212,7 +212,7 @@ class AuditReplayCase(unittest.TestCase):
         shutil.rmtree(self.ws, ignore_errors=True)
 
     def cli(self, *args: str, now: str | None = None) -> tuple[int, str, str]:
-        env = dict(os.environ, RTC_WORKSPACE=str(self.ws), PYTHONIOENCODING="utf-8")
+        env = dict(os.environ, RTC_TEST="1", RTC_WORKSPACE=str(self.ws), PYTHONIOENCODING="utf-8")
         cmd = [sys.executable, str(RTC), "--workspace", str(self.ws), *args]
         if now is not None:
             cmd += ["--now", now]

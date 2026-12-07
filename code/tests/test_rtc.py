@@ -31,7 +31,7 @@ import rtc  # noqa: E402  (回滚竞态测试直接调 cmd_postpone)
 
 RTC = REPO / "code" / "rtc.py"
 SCHEMA = REPO / "contract" / "routine.schema.json"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, RTC_TEST="1", PYTHONIOENCODING="utf-8")
 
 try:
     import jsonschema  # noqa: F401

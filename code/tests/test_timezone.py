@@ -23,7 +23,7 @@ sys.path.insert(0, str(REPO / "code"))
 import rtc_core as core  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, RTC_TEST="1", PYTHONIOENCODING="utf-8")
 UTC = UTC
 
 

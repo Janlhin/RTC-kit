@@ -11,9 +11,13 @@ planDate / 非法 planDate / 未来 planDate 在时刻表写入前拒绝。
 import contextlib
 import io
 import json
+import os
 from unittest.mock import patch
 
 from test_rtc import RtcCase, base_routine, rtc
+
+# 进程内直调 rtc.main：--now 门禁只认进程环境里的 RTC_TEST。
+os.environ.setdefault("RTC_TEST", "1")
 
 
 def _two_window_routine() -> dict:

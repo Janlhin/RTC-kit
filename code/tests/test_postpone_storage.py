@@ -1,10 +1,14 @@
 import contextlib
 import io
 import json
+import os
 import shlex
 from unittest.mock import patch
 
 from test_rtc import RtcCase, base_routine, rtc
+
+# 进程内直调 rtc.main：--now 门禁只认进程环境里的 RTC_TEST。
+os.environ.setdefault("RTC_TEST", "1")
 
 
 class TestPostponeStorageErrors(RtcCase):
