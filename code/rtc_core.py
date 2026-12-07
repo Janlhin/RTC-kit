@@ -4903,9 +4903,19 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
         print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
 
 
+def _fake_time_allowed(args: argparse.Namespace) -> bool:
+    """``--now`` 伪造时间只在测试模式（RTC_TEST=1）或显式放行时接受，缺省拒绝。"""
+    return os.environ.get("RTC_TEST") == "1" or bool(getattr(args, "allow_fake_time", False))
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="rtc", description="Rules_Todo_Cron 确定性核心")
     p.add_argument("--workspace", default=None)
+    p.add_argument(
+        "--allow-fake-time",
+        action="store_true",
+        help="允许 --now 注入伪造时间（仅测试/诊断用；缺省一律拒绝）",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("plan", help="生成今天账本；默认顺手预排明天")
@@ -5266,10 +5276,15 @@ def main(argv: list[str] | None = None) -> int:
     sr.set_defaults(func=remote_sync.cmd_remote_sync)
 
     args = p.parse_args(argv)
-    if args.workspace:
-        set_workspace(Path(args.workspace))
-
     try:
+        if args.workspace:
+            set_workspace(Path(args.workspace))
+        if getattr(args, "now", None) is not None and not _fake_time_allowed(args):
+            print(
+                "拒绝使用伪造时间：--now 仅在 RTC_TEST=1 或显式 --allow-fake-time 时可用",
+                file=sys.stderr,
+            )
+            return 3
         if getattr(args, "now", None) is not None:
             parse_iso(args.now, UTC)  # Validate syntax before early returns or file writes.
         rc = cast(int, args.func(args))
@@ -5282,3 +5297,6 @@ def main(argv: list[str] | None = None) -> int:
     except Conflict as e:
         print(f"状态冲突：{e}", file=sys.stderr)
         return 2
+    except rtc_clock.ClockUnavailable:
+        print("拒绝使用本机时间：外部 NTP 不可用", file=sys.stderr)
+        return 3
