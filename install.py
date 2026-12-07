@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import importlib
 import json
 import os
 import re
@@ -53,7 +54,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_TZ = "Asia/Shanghai"
@@ -223,7 +224,7 @@ def offset_for(name: str) -> str:
 
 def _windows_zone_key() -> str | None:
     try:
-        import winreg
+        winreg = cast(Any, importlib.import_module("winreg"))
     except ImportError:  # 非 Windows（或裁剪过的解释器）
         return None
     try:
