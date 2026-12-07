@@ -37,6 +37,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_calindex as calindex  # noqa: E402
+import rtc_clock  # noqa: E402
 import rtc_events as events  # noqa: E402
 import rtc_ics as ics  # noqa: E402
 
@@ -78,7 +79,7 @@ def _ledger_index(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
 
 def plan_migration(workspace: Path, *, as_of: date | None = None) -> dict[str, Any]:
     """投影计划：只读旧文件，算出将新增 / 已存在跳过 / 账本孤儿清单，不写盘。"""
-    ref_day = as_of or datetime.now().date()
+    ref_day = as_of or rtc_clock.now().date()
     routine = _read_json(workspace / ROUTINE_REL)
     state = _read_json(workspace / STATE_REL)
     envelope = events.load_events(workspace)
@@ -126,13 +127,13 @@ def plan_migration(workspace: Path, *, as_of: date | None = None) -> dict[str, A
 def _backup(workspace: Path, backup_dir: Path) -> Path:
     """真跑前备份：影子账本原样拷走，旧文件留快照与哈希；manifest 供回滚对账。"""
     backup_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+    stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
     dest = backup_dir / f"{stamp}-migrate"
     dest.mkdir()
 
     events_file = events.events_path(workspace)
     manifest: dict[str, Any] = {
-        "createdAt": datetime.now().astimezone().isoformat(),
+        "createdAt": rtc_clock.now().astimezone().isoformat(),
         "workspace": str(workspace),
         "files": {},
         "restored": False,
@@ -304,7 +305,7 @@ def _project_to_ics(workspace: Path, as_of: date | None) -> tuple[list[dict[str,
             file=sys.stderr,
         )
     ledger_date = str(state.get("planDate")) if state and state.get("planDate") else None
-    ref_day = as_of or datetime.now().date()
+    ref_day = as_of or rtc_clock.now().date()
     existing = _existing_alias_index(workspace)
 
     projected: list[dict[str, Any]] = []
@@ -341,7 +342,7 @@ def _project_to_ics(workspace: Path, as_of: date | None) -> tuple[list[dict[str,
 
 def plan_migration_to_ics(workspace: Path, *, as_of: date | None = None) -> dict[str, Any]:
     """dry-run：只读旧文件，算出将写入 ``.ics`` 的事件清单，不写任何文件。"""
-    ref_day = as_of or datetime.now().date()
+    ref_day = as_of or rtc_clock.now().date()
     projected, meta = _project_to_ics(workspace, ref_day)
     planned = [
         {
@@ -359,12 +360,12 @@ def plan_migration_to_ics(workspace: Path, *, as_of: date | None = None) -> dict
 def _backup_ics(workspace: Path, backup_dir: Path) -> Path:
     """真跑前备份：calendar/ 目录、索引 db、影子账本原样拷走，旧文件留快照与哈希。"""
     backup_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
+    stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
     dest = backup_dir / f"{stamp}-to-ics"
     dest.mkdir()
 
     manifest: dict[str, Any] = {
-        "createdAt": datetime.now().astimezone().isoformat(),
+        "createdAt": rtc_clock.now().astimezone().isoformat(),
         "workspace": str(workspace),
         "files": {},
         "dirs": {},
@@ -433,7 +434,7 @@ def _shadow_event_from_ics(ev: dict[str, Any]) -> dict[str, Any]:
     if status not in _VALID_STATUS:
         status = "scheduled"
     kind = ev.get("kind") if ev.get("kind") in _VALID_KIND else "once"
-    stamp = datetime.now().astimezone().isoformat()
+    stamp = rtc_clock.now().astimezone().isoformat()
     event: dict[str, Any] = {
         "uid": str(ev["uid"]),
         "title": ev.get("title") or ev.get("summary"),
@@ -471,7 +472,7 @@ def apply_migration_to_ics(workspace: Path, backup_dir: Path, *, as_of: date | N
     plan = plan_migration_to_ics(workspace, as_of=as_of)
     backup = _backup_ics(workspace, backup_dir)
 
-    projected, _meta = _project_to_ics(workspace, as_of or datetime.now().date())
+    projected, _meta = _project_to_ics(workspace, as_of or rtc_clock.now().date())
     existing, snapshot = ics.load_all_events_with_snapshot(workspace)
     by_uid: dict[str, dict[str, Any]] = {str(ev["uid"]): ev for ev in existing}
     for ev in projected:

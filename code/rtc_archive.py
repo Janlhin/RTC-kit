@@ -19,10 +19,11 @@ import sys
 import tempfile
 import zipfile
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+import rtc_clock
 import rtc_core as core
 
 # ---------------------------------------------------------------- 多盘本地备份
@@ -216,7 +217,7 @@ def snapshot_tasks(keep: int | None = None) -> Path | None:
     if existing and existing[-1].read_bytes() == content:
         return None
     backups.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).astimezone().strftime("%Y%m%d-%H%M%S")
+    stamp = rtc_clock.utcnow().astimezone().strftime("%Y%m%d-%H%M%S")
     path = backups / f"tasks.{stamp}.md"
     n = 2
     while path.exists():  # 同一秒里改两次：加序号，别覆盖上一份
@@ -479,7 +480,7 @@ def daily_backup(now: datetime) -> list[str]:
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    today = date.today().isoformat()
+    today = rtc_clock.now().date().isoformat()
     targets, keep = backup_config()
     if args.to:
         targets = [Path(p) for p in args.to]
@@ -499,7 +500,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         print(f"backup: {e}", file=sys.stderr)
     # 手动备份同样要记账：status 那一行读的就是这份记录
     zip_state = "written" if (written or existing) else ("failed" if errors else "none")
-    record_mark(today, datetime.now(), len(written) + len(existing), None, errors, zip=zip_state)
+    record_mark(today, rtc_clock.now(), len(written) + len(existing), None, errors, zip=zip_state)
     if not written and not existing:
         return 3
     return 0
@@ -698,7 +699,7 @@ def cmd_gitarchive(args: argparse.Namespace) -> int:
         print(f"gitarchive: 配置写不进去：{e}", file=sys.stderr)
         return 3
 
-    did, errors = git_archive(datetime.now().astimezone())
+    did, errors = git_archive(rtc_clock.now().astimezone())
     for msg in errors:
         print(f"gitarchive: {msg}", file=sys.stderr)
     if errors:

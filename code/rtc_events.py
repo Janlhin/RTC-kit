@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import rtc_clock
+
 UID_DOMAIN = "rtc-kit"
 DEFAULT_OWNER = "self"
 DEFAULT_OFFSET = "+08:00"
@@ -215,7 +217,7 @@ def map_window(
     - ``ledger``：当天账本里同 id 的实例；缺省时按模板投影。
     - ``existing_uid``：别名表命中的旧 uid；不传则新生成一个。
     """
-    stamp = (now or datetime.now().astimezone()).isoformat()
+    stamp = (now or rtc_clock.now().astimezone()).isoformat()
     kind = _kind(w, ledger)
     event_tzid: str | None = None
 
@@ -264,7 +266,7 @@ def empty_envelope(now: datetime | None = None) -> dict[str, Any]:
     """空影子账本信封；``events`` 与 ``aliases`` 双向索引就位。"""
     return {
         "version": 1,
-        "generatedAt": (now or datetime.now().astimezone()).isoformat(),
+        "generatedAt": (now or rtc_clock.now().astimezone()).isoformat(),
         "events": [],
         "aliases": {},
     }
@@ -325,7 +327,7 @@ def upsert_event(envelope: dict[str, Any], event: dict[str, Any]) -> None:
 
 def save_events(workspace: Path, envelope: dict[str, Any]) -> None:
     """原子落盘影子账本：临时文件 + fsync + ``os.replace``。只碰自己的影子文件。"""
-    envelope["generatedAt"] = datetime.now().astimezone().isoformat()
+    envelope["generatedAt"] = rtc_clock.now().astimezone().isoformat()
     path = events_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"

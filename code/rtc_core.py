@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import rtc_archive as archive
 import rtc_audit as audit
 import rtc_brief as brief
+import rtc_clock
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
 import rtc_ics as ics
@@ -151,7 +152,7 @@ def resolve_tz(routine: dict[str, Any]) -> tzinfo:
 
 
 def now_for(routine: dict[str, Any]) -> datetime:
-    return datetime.now(resolve_tz(routine))
+    return rtc_clock.now(resolve_tz(routine))
 
 
 def zone_label(routine: dict[str, Any]) -> str:
@@ -172,6 +173,7 @@ def set_workspace(path: Path) -> None:
     ROUTINE = WORKSPACE / "rules" / "routines.json"
     DB = WORKSPACE / "state" / "metrics.db"
     SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
+    rtc_clock.set_workspace(path)
 
 
 def load_json(path: Path) -> Any:
@@ -654,7 +656,7 @@ def _restore_from_last_backup() -> str | None:
     try:
         bdir.mkdir(parents=True, exist_ok=True)
         if ROUTINE.exists():
-            stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+            stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S")
             bad = bdir / f"routines.corrupt-{stamp}.json"
             shutil.copyfile(ROUTINE, bad)
     except OSError:
@@ -1934,7 +1936,7 @@ def delivery_summary(day: str) -> dict[str, Any]:
 
 
 def cmd_delivery(args: argparse.Namespace) -> int:
-    day = args.date or datetime.now(_fixed_offset(DEFAULT_OFFSET)).date().isoformat()
+    day = args.date or rtc_clock.now(_fixed_offset(DEFAULT_OFFSET)).date().isoformat()
     if not delivery_log().exists():
         print(
             "delivery: 还没有投递回执（state/delivery.log 不存在）——"
@@ -1958,7 +1960,7 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
         print(f"delivery-record: --result 只能是 ok / fail，收到 {args.result}", file=sys.stderr)
         return 3
     tz = _fixed_offset(DEFAULT_OFFSET)
-    at = parse_iso(args.at, tz) if args.at else datetime.now(_fixed_offset(DEFAULT_OFFSET))
+    at = parse_iso(args.at, tz) if args.at else rtc_clock.now(_fixed_offset(DEFAULT_OFFSET))
     record_delivery(args.window or "-", args.target, args.result, args.error, at)
     print(f"delivery-record: 已记 {at.isoformat()} {args.result}")
     return 0
@@ -3809,7 +3811,7 @@ def seal_routine(digest: str | None = None) -> None:
         data = {
             "digest": digest or file_digest(ROUTINE),
             "windows": len((load_json(ROUTINE) or {}).get("alarmWindows") or []),
-            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "at": rtc_clock.now().astimezone().isoformat(timespec="seconds"),
         }
         p = seal_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -3843,7 +3845,7 @@ def audit_routine(routine: dict[str, Any]) -> list[str]:
     try:
         bdir = WORKSPACE / "state" / BACKUP_DIR
         bdir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S")
         backup = bdir / f"routines.handedit-{stamp}.json"
         shutil.copyfile(ROUTINE, backup)
     except OSError:
@@ -4859,7 +4861,7 @@ def _today_for_tasks() -> date:
     try:
         return now_for(load_routine()).date()
     except (Validation, OSError, ValueError, TypeError):
-        return date.today()
+        return rtc_clock.now().date()
 
 
 def cmd_rebuild_ics(args: argparse.Namespace) -> int:

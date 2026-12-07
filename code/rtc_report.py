@@ -27,6 +27,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rtc_brief as brief  # noqa: E402
+import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 
 
@@ -111,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # 早报按工作区时区算「今天」，不能跟着宿主机系统时区跑。
             routine = core.load_routine(read_only=True)
-            day = datetime.now(core.resolve_tz(routine)).date()
+            day = rtc_clock.now(core.resolve_tz(routine)).date()
     except ValueError:
         print(f"rtc_report: 日期看不懂：{args.date}（要 YYYY-MM-DD）", file=sys.stderr)
         return 3

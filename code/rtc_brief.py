@@ -11,6 +11,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
+import rtc_clock
 import rtc_core as core
 import rtc_history as history
 
@@ -544,7 +545,7 @@ def now_context(args: argparse.Namespace) -> int:
         routine = {}
         warnings.append(f"作息读不出来（{e}），时区按默认 {core.DEFAULT_OFFSET}")
     tz = core.resolve_tz(routine)
-    now = core.parse_iso(args.now, tz) if args.now else datetime.now(tz)
+    now = core.parse_iso(args.now, tz) if args.now else rtc_clock.now(tz)
     try:
         state = core.load_state()
     except core.Validation as e:
