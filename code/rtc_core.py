@@ -767,11 +767,15 @@ def self_check(
     now: datetime,
     first_run: bool = False,
     heartbeat: tuple[datetime | None, datetime | None] | None = None,
+    *,
+    skip_zero_fire: bool = False,
 ) -> list[str]:
     """只报告「任务在跑但可能没送达」的信号，正常时不输出任何东西。
 
     `heartbeat` 用于在 due 内部调用时传入「本次刷新之前」的心跳——否则
     due 刚写下的 attemptAt 会让「从没成功判定」这条检查永远看不到问题。
+    `skip_zero_fire` 只用于预排账本激活轮：那一轮不对外投递，也不该夹带
+    昨天的零触发告知，但心跳/自检告警仍要照常检查。
     """
     probs: list[str] = []
     if heartbeat is None:
@@ -813,14 +817,15 @@ def self_check(
     # 休眠，不是「响了没人理」。用户的动作完全不同——前者只需知道一声、不影响今天，
     # 后者才需要补确认。所以这里只告知一句，不和 missed（响过没确认）混为一谈。
     zero_fire: list[str] = []
-    for h in state.get("history", []):
-        if h.get("date") != yesterday:
-            continue
-        st = str(h.get("state") or "")
-        fires = int(h.get("fires", 0) or 0)
-        # 旧账本没有 never_fired：那时零触发被记成 missed + fires==0，按同义兼容。
-        if st == "never_fired" or (st == "missed" and fires == 0):
-            zero_fire.append(str(h.get("label") or h.get("id") or "?"))
+    if not skip_zero_fire:
+        for h in state.get("history", []):
+            if h.get("date") != yesterday:
+                continue
+            st = str(h.get("state") or "")
+            fires = int(h.get("fires", 0) or 0)
+            # 旧账本没有 never_fired：那时零触发被记成 missed + fires==0，按同义兼容。
+            if st == "never_fired" or (st == "missed" and fires == 0):
+                zero_fire.append(str(h.get("label") or h.get("id") or "?"))
     if zero_fire:
         shown = "」「".join(zero_fire[:3])
         more = "" if len(zero_fire) <= 3 else f"，等 {len(zero_fire)} 个"
@@ -2463,8 +2468,13 @@ def cmd_due(args: argparse.Namespace) -> int:
         # 自检跟着 due 走：plan 一天只跑一次，崩了 due 还活着。
         # 同一问题每天只投一次，不刷屏。
         state = load_state()
-        if state is not None and not getattr(args, "_promoted_now", False):
-            for line in self_check(state, now, heartbeat=(hb_before, hb_attempt_before)):
+        if state is not None:
+            for line in self_check(
+                state,
+                now,
+                heartbeat=(hb_before, hb_attempt_before),
+                skip_zero_fire=getattr(args, "_promoted_now", False),
+            ):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
     return rc
