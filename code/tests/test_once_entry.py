@@ -132,14 +132,18 @@ class TestOnceEntry(_OnceCase):
         self.assertEqual((window["start"], window["end"]), ("15:00", "15:05"))
 
     def test_duplicate_window_rejected(self):
-        """同一时刻同一日期的窗口已存在：拒绝，不重复追加。"""
+        """同一时刻同一日期的窗口已存在：拒绝，不重复追加。
+
+        夹具按当前默认宽度（一个 tick = 5 分钟）写成 15:00–15:05；去重只看 id，
+        宽度不参与判定，但夹具跟着默认值走，免得读用例的人以为默认还是 4 分钟。
+        """
         routine = base_routine()
         routine["alarmWindows"].append(
             {
                 "id": "once-1500-20261118",
                 "label": "旧提醒",
                 "start": "15:00",
-                "end": "15:04",
+                "end": "15:05",
                 "intervalMin": 5,
                 "expectFires": 1,
                 "oneOff": True,
@@ -301,6 +305,24 @@ class TestOnceTickTolerance(_OnceCase):
         self.assertEqual(window["state"], "missed")
         self.assertEqual(window["missedReason"], "window_expired")
         self.assertEqual(window["fireCount"], 0)
+
+    def test_late_night_window_is_clamped_to_day_end(self):
+        """23:5x 的终点被钳到 23:59（已知限制）：宽度不足一个 tick 时靠宽限兜底。
+
+        钳制保留「窗口不跨午夜」的既有约束；代价是 23:56 这类起点落地只有 3 分钟。
+        日内最后一个 tick（23:59:00.5）仍要能命中，别让钳制把深夜提醒变成必漏。
+        """
+        wid = self.register("23:56", "深夜", self.today)
+        window = next(w for w in self.routine_windows() if w["id"] == wid)
+        self.assertEqual((window["start"], window["end"]), ("23:56", "23:59"), "终点钳到当日末")
+
+        self.plan_at("23:58:00")
+        self.assertEqual(self.window(wid)["state"], "pending")
+
+        rc, out, err = self.due_at("23:59:00.500000")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("深夜", out, "钳短后的窗口在日内最后一个 tick 仍要靠宽限命中")
+        self.assertEqual(self.window(wid)["state"], "delivered")
 
     def test_grace_does_not_apply_to_periodic_window(self):
         """同一 tick 下：到期后 30 秒，周期窗口判 missed，一次性窗口照常响。"""

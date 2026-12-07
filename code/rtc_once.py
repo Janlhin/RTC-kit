@@ -21,7 +21,9 @@
 
 延迟策略（issue #173；口径见 ``docs/behavior-contract.md`` §2.2）:
   - 窗口宽度最小 5 分钟（= 一个 due tick），比它窄的窗口会在 tick 抖动时整条错过；
-  - 结束点另有 90 秒宽限（``rtc_core.ONCE_GRACE_SEC``），只对 ``oneOff`` 生效。
+  - 结束点另有 90 秒宽限（``rtc_core.ONCE_GRACE_SEC``），只对 ``oneOff`` 生效；
+  - 已知限制：23:5x 的终点被钳到 23:59（窗口不跨午夜），钳短后不足一个 tick 的窗口
+    只靠日内最后一个 tick 的宽限命中，跨午夜不补响。
 """
 
 import argparse
