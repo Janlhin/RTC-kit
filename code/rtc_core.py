@@ -2463,7 +2463,7 @@ def cmd_due(args: argparse.Namespace) -> int:
         # 自检跟着 due 走：plan 一天只跑一次，崩了 due 还活着。
         # 同一问题每天只投一次，不刷屏。
         state = load_state()
-        if state is not None:
+        if state is not None and not getattr(args, "_promoted_now", False):
             for line in self_check(state, now, heartbeat=(hb_before, hb_attempt_before)):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
@@ -2562,6 +2562,10 @@ def _due_eval(
             promoted = False
         if promoted:
             state = load_state()
+            # 激活轮只负责把预排账本转正，不是「次日首次对外输出」：这一轮不投递
+            # 当天窗口，也不该顺手把昨天的零触发告知塞进来（#180 回归）。
+            # 标记只活在本次 args 上，下一次 due 会重新判定。
+            vars(args)["_promoted_now"] = True
     if not state or state.get("planDate") != today:
         try:
             rc = cmd_plan(argparse.Namespace(now=now.isoformat(), force=False))

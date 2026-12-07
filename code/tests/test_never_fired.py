@@ -207,6 +207,22 @@ class TestSelfCheckWording(NeverFiredCase):
         self.assertIn("旧记录", out)
         self.assertIn("没有响过（可能设备休眠）", out)
 
+    def test_prebuilt_activation_tick_stays_silent(self):
+        """预排账本激活轮不投递、也不夹带昨天的零触发告知；下一轮再告知。"""
+        self.cli("plan", now=f"{self._yesterday()}T05:30:00+08:00")
+        self.cli("due", now=f"{self._yesterday()}T09:00:00+08:00")
+        self.assertEqual(self.window("wake")["state"], "never_fired")
+
+        rc, out, err = self.cli("due", now="2026-11-11T06:55:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("起床", out, "激活轮只转正预排账本，不该投递当天窗口")
+        self.assertNotIn("没有响过", out, "激活轮不该夹带昨天的零触发告知")
+
+        rc, out, err = self.cli("due", now="2026-11-11T07:00:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("起床", out, "激活后的第一个正常 tick 仍要照常响")
+        self.assertIn("没有响过", out, "零触发告知不能因为激活轮被永久吞掉")
+
     def test_many_zero_fire_windows_collapse_into_one_line(self):
         """多个零触发窗口合成一句，最多列 3 个 + 等 N 个。"""
         r = base_routine()
