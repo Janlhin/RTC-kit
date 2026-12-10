@@ -5649,6 +5649,36 @@ class TestReportMaterial(RtcCase):
         )
         return p.returncode, p.stdout, p.stderr
 
+    def test_material_workspace_precedes_date_lookup(self):
+        """显式工作区优先于 cwd / RTC_WORKSPACE；不带 --date 也必须成功。"""
+        self.write_routine(base_routine(timezone=None, tzOffset="+00:00"))
+        (self.ws / "tasks.md").write_text("## Today\n\n- [ ] workspace-marker\n", encoding="utf-8")
+        before = {p.relative_to(self.ws): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+        script = REPO / "code" / "rtc_report.py"
+        with tempfile.TemporaryDirectory(prefix="rtc-report-cwd-") as other:
+            for inherited in (None, other):
+                with self.subTest(inherited_workspace=inherited):
+                    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+                    # 保留覆盖率汇总路径；子进程换 cwd 后不能把探针文件写进待检目录。
+                    if "COVERAGE_PROCESS_START" in env:
+                        env["COVERAGE_FILE"] = str(Path(env.get("COVERAGE_FILE", ".coverage")).resolve())
+                    env.pop("RTC_WORKSPACE", None)
+                    if inherited is not None:
+                        env["RTC_WORKSPACE"] = inherited
+                    result = subprocess.run(
+                        [sys.executable, str(script), "--workspace", os.path.relpath(self.ws, other)],
+                        cwd=other,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("workspace-marker", result.stdout)
+                    self.assertEqual(list(Path(other).iterdir()), [])
+        after = {p.relative_to(self.ws): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()}
+        self.assertEqual(after, before, "素材生成不得修改任何工作区文件")
+
     def test_material_contains_three_sources(self):
         self.write_routine(base_routine())
         (self.ws / "tasks.md").write_text(
