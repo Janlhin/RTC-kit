@@ -2469,7 +2469,7 @@ def _dry_run_ignore(dir_path: str, names: list[str]) -> set[str]:
     return ignored
 
 
-def _dry_run_shadow() -> Path:
+def _dry_run_shadow(parent: str | None = None) -> Path:
     """把工作区复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
 
     副本与真实工作区对齐：判定读的是真实时刻表 / 账本，推演中要写出去的状态、
@@ -2477,7 +2477,7 @@ def _dry_run_shadow() -> Path:
     Python 缓存这些判定不读的大块数据不搬（见 ``_dry_run_ignore``），但时刻表自愈
     依赖的 ``state/backups/routines.program-last.json`` 必须补进来。
     """
-    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-"))
+    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-", dir=parent))
     if WORKSPACE.exists():
         shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True, ignore=_dry_run_ignore)
         keep = WORKSPACE / "state" / BACKUP_DIR / _DRY_RUN_KEEP_BACKUP
@@ -2485,6 +2485,10 @@ def _dry_run_shadow() -> Path:
             dest = shadow / "state" / BACKUP_DIR
             dest.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(keep, dest / _DRY_RUN_KEEP_BACKUP)
+    # 备份配置只控制外部副作用，不是提醒判定输入；预演不得沿用绝对路径或远端。
+    backup = shadow / "rules" / "backup.json"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text("{}", encoding="utf-8")
     return shadow
 
 
@@ -2516,6 +2520,18 @@ def _dry_run_diff(pre: dict[str, Any] | None, post: dict[str, Any] | None) -> li
 
 
 def cmd_due(args: argparse.Namespace) -> int:
+    if not getattr(args, "dry_run", False):
+        return _cmd_due(args)
+    real_ws = WORKSPACE
+    with tempfile.TemporaryDirectory(prefix="rtc-preview-") as parent:
+        try:
+            set_workspace(_dry_run_shadow(parent))
+            return _cmd_due(args)
+        finally:
+            set_workspace(real_ws)
+
+
+def _cmd_due(args: argparse.Namespace) -> int:
     """due 入口：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
 
     `_due_eval` 的所有 return 0（含「正确判定为静默」）都算判定完整走完；
@@ -2528,8 +2544,6 @@ def cmd_due(args: argparse.Namespace) -> int:
     """
     dry_run = bool(getattr(args, "dry_run", False))
     real_ws = WORKSPACE
-    if dry_run:
-        set_workspace(_dry_run_shadow())
     routine = load_routine()
     for line in take_notices():
         print(line)
@@ -2761,6 +2775,7 @@ def _due_eval(
                 w["state"] = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
                 w.pop("missedReason", None)
                 w.pop("missedAt", None)
+                missed_changes.append((w["id"], prior))
             else:
                 w["state"] = "missed"
                 w["missedAt"] = now.isoformat()
@@ -2802,6 +2817,17 @@ def _due_eval(
             print(f"due: 写入冲突（{e}），提前提醒本次静默，下一 tick 重试", file=sys.stderr)
             raise _DueConflict() from e
         _record_history(state, routine, kind=hist_kind, window=pre_hit["id"], note=pre_cand["label"], ts=now)
+        for wid, prior in missed_changes:
+            after = next((x for x in state["windows"] if x["id"] == wid), None)
+            audit.record(
+                "due-missed",
+                wid,
+                actor=audit.ACTOR_PROGRAM,
+                source="due",
+                old={"window": prior},
+                new=_audit_state_change(state, after),
+                ts=now,
+            )
         audit.record(
             audit_action,
             pre_hit["id"],
