@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import rtc_archive as archive
 import rtc_audit as audit
 import rtc_brief as brief
+import rtc_clock
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
 import rtc_ics as ics
@@ -151,7 +152,7 @@ def resolve_tz(routine: dict[str, Any]) -> tzinfo:
 
 
 def now_for(routine: dict[str, Any]) -> datetime:
-    return datetime.now(resolve_tz(routine))
+    return rtc_clock.now(resolve_tz(routine))
 
 
 def zone_label(routine: dict[str, Any]) -> str:
@@ -172,6 +173,7 @@ def set_workspace(path: Path) -> None:
     ROUTINE = WORKSPACE / "rules" / "routines.json"
     DB = WORKSPACE / "state" / "metrics.db"
     SCHEDULE_DIR = WORKSPACE / "state" / "schedule"
+    rtc_clock.set_workspace(path)
 
 
 def load_json(path: Path) -> Any:
@@ -654,7 +656,7 @@ def _restore_from_last_backup() -> str | None:
     try:
         bdir.mkdir(parents=True, exist_ok=True)
         if ROUTINE.exists():
-            stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+            stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S")
             bad = bdir / f"routines.corrupt-{stamp}.json"
             shutil.copyfile(ROUTINE, bad)
     except OSError:
@@ -1934,7 +1936,7 @@ def delivery_summary(day: str) -> dict[str, Any]:
 
 
 def cmd_delivery(args: argparse.Namespace) -> int:
-    day = args.date or datetime.now(_fixed_offset(DEFAULT_OFFSET)).date().isoformat()
+    day = args.date or rtc_clock.now(_fixed_offset(DEFAULT_OFFSET)).date().isoformat()
     if not delivery_log().exists():
         print(
             "delivery: 还没有投递回执（state/delivery.log 不存在）——"
@@ -1958,7 +1960,7 @@ def cmd_delivery_record(args: argparse.Namespace) -> int:
         print(f"delivery-record: --result 只能是 ok / fail，收到 {args.result}", file=sys.stderr)
         return 3
     tz = _fixed_offset(DEFAULT_OFFSET)
-    at = parse_iso(args.at, tz) if args.at else datetime.now(_fixed_offset(DEFAULT_OFFSET))
+    at = parse_iso(args.at, tz) if args.at else rtc_clock.now(_fixed_offset(DEFAULT_OFFSET))
     record_delivery(args.window or "-", args.target, args.result, args.error, at)
     print(f"delivery-record: 已记 {at.isoformat()} {args.result}")
     return 0
@@ -2467,7 +2469,7 @@ def _dry_run_ignore(dir_path: str, names: list[str]) -> set[str]:
     return ignored
 
 
-def _dry_run_shadow() -> Path:
+def _dry_run_shadow(parent: str | None = None) -> Path:
     """把工作区复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
 
     副本与真实工作区对齐：判定读的是真实时刻表 / 账本，推演中要写出去的状态、
@@ -2475,7 +2477,7 @@ def _dry_run_shadow() -> Path:
     Python 缓存这些判定不读的大块数据不搬（见 ``_dry_run_ignore``），但时刻表自愈
     依赖的 ``state/backups/routines.program-last.json`` 必须补进来。
     """
-    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-"))
+    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-", dir=parent))
     if WORKSPACE.exists():
         shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True, ignore=_dry_run_ignore)
         keep = WORKSPACE / "state" / BACKUP_DIR / _DRY_RUN_KEEP_BACKUP
@@ -2483,6 +2485,10 @@ def _dry_run_shadow() -> Path:
             dest = shadow / "state" / BACKUP_DIR
             dest.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(keep, dest / _DRY_RUN_KEEP_BACKUP)
+    # 备份配置只控制外部副作用，不是提醒判定输入；预演不得沿用绝对路径或远端。
+    backup = shadow / "rules" / "backup.json"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text("{}", encoding="utf-8")
     return shadow
 
 
@@ -2514,6 +2520,18 @@ def _dry_run_diff(pre: dict[str, Any] | None, post: dict[str, Any] | None) -> li
 
 
 def cmd_due(args: argparse.Namespace) -> int:
+    if not getattr(args, "dry_run", False):
+        return _cmd_due(args)
+    real_ws = WORKSPACE
+    with tempfile.TemporaryDirectory(prefix="rtc-preview-") as parent:
+        try:
+            set_workspace(_dry_run_shadow(parent))
+            return _cmd_due(args)
+        finally:
+            set_workspace(real_ws)
+
+
+def _cmd_due(args: argparse.Namespace) -> int:
     """due 入口：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
 
     `_due_eval` 的所有 return 0（含「正确判定为静默」）都算判定完整走完；
@@ -2526,8 +2544,6 @@ def cmd_due(args: argparse.Namespace) -> int:
     """
     dry_run = bool(getattr(args, "dry_run", False))
     real_ws = WORKSPACE
-    if dry_run:
-        set_workspace(_dry_run_shadow())
     routine = load_routine()
     for line in take_notices():
         print(line)
@@ -2759,6 +2775,7 @@ def _due_eval(
                 w["state"] = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
                 w.pop("missedReason", None)
                 w.pop("missedAt", None)
+                missed_changes.append((w["id"], prior))
             else:
                 w["state"] = "missed"
                 w["missedAt"] = now.isoformat()
@@ -2800,6 +2817,17 @@ def _due_eval(
             print(f"due: 写入冲突（{e}），提前提醒本次静默，下一 tick 重试", file=sys.stderr)
             raise _DueConflict() from e
         _record_history(state, routine, kind=hist_kind, window=pre_hit["id"], note=pre_cand["label"], ts=now)
+        for wid, prior in missed_changes:
+            after = next((x for x in state["windows"] if x["id"] == wid), None)
+            audit.record(
+                "due-missed",
+                wid,
+                actor=audit.ACTOR_PROGRAM,
+                source="due",
+                old={"window": prior},
+                new=_audit_state_change(state, after),
+                ts=now,
+            )
         audit.record(
             audit_action,
             pre_hit["id"],
@@ -3809,7 +3837,7 @@ def seal_routine(digest: str | None = None) -> None:
         data = {
             "digest": digest or file_digest(ROUTINE),
             "windows": len((load_json(ROUTINE) or {}).get("alarmWindows") or []),
-            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "at": rtc_clock.now().astimezone().isoformat(timespec="seconds"),
         }
         p = seal_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -3843,7 +3871,7 @@ def audit_routine(routine: dict[str, Any]) -> list[str]:
     try:
         bdir = WORKSPACE / "state" / BACKUP_DIR
         bdir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+        stamp = rtc_clock.now().astimezone().strftime("%Y%m%d-%H%M%S")
         backup = bdir / f"routines.handedit-{stamp}.json"
         shutil.copyfile(ROUTINE, backup)
     except OSError:
@@ -4859,7 +4887,7 @@ def _today_for_tasks() -> date:
     try:
         return now_for(load_routine()).date()
     except (Validation, OSError, ValueError, TypeError):
-        return date.today()
+        return rtc_clock.now().astimezone().date()
 
 
 def cmd_rebuild_ics(args: argparse.Namespace) -> int:
@@ -4882,6 +4910,7 @@ _ROUTINE_TRUTH_WRITERS = (
     cmd_enable,
     cmd_postpone,
     cmd_cancel,
+    cmd_complete,
 )
 
 
@@ -4897,13 +4926,23 @@ def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Names
         return
     try:
         ics_sync.sync_routine_windows_to_ics(WORKSPACE)
-    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+    except (ics.IcsError, ics.IcsConflict, OSError, rtc_clock.ClockUnavailable) as e:
         print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
+
+
+def _fake_time_allowed(args: argparse.Namespace) -> bool:
+    """``--now`` 伪造时间只在测试模式（RTC_TEST=1）或显式放行时接受，缺省拒绝。"""
+    return os.environ.get("RTC_TEST") == "1" or bool(getattr(args, "allow_fake_time", False))
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="rtc", description="Rules_Todo_Cron 确定性核心")
     p.add_argument("--workspace", default=None)
+    p.add_argument(
+        "--allow-fake-time",
+        action="store_true",
+        help="允许 --now 注入伪造时间（仅测试/诊断用；缺省一律拒绝）",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("plan", help="生成今天账本；默认顺手预排明天")
@@ -5202,6 +5241,20 @@ def main(argv: list[str] | None = None) -> int:
     sno.add_argument("--json", action="store_true")
     sno.set_defaults(func=brief.cmd_now)
 
+    sck = sub.add_parser("clock", help="外部 NTP 时钟状态：来源 / 偏移 / 批次健康统计")
+    sck.add_argument("--json", action="store_true")
+    sck.add_argument(
+        "--refresh",
+        action="store_true",
+        help="批次轮询刷新时钟缓存（默认只读缓存 / 按需校对）",
+    )
+    sck.add_argument(
+        "--all",
+        action="store_true",
+        help="全量探测全部时钟源（纯诊断，慢）",
+    )
+    sck.set_defaults(func=rtc_clock.cmd_clock)
+
     sl = sub.add_parser("list", help="L2 行程本查询：事件 + 旧窗口（只读）")
     sl.add_argument("--date", help="YYYY-MM-DD，查这一天")
     sl.add_argument("--year", help="YYYY，查这一年 1/1–12/31")
@@ -5264,12 +5317,22 @@ def main(argv: list[str] | None = None) -> int:
     sr.set_defaults(func=remote_sync.cmd_remote_sync)
 
     args = p.parse_args(argv)
-    if args.workspace:
-        set_workspace(Path(args.workspace))
-
     try:
+        if args.workspace:
+            set_workspace(Path(args.workspace))
+        else:
+            # 时钟的缓存/健康文件必须跟着 core 的工作区走，不能落在进程 cwd。
+            set_workspace(WORKSPACE)
+        if getattr(args, "now", None) is not None and not _fake_time_allowed(args):
+            print(
+                "拒绝使用伪造时间：--now 仅在 RTC_TEST=1 或显式 --allow-fake-time 时可用",
+                file=sys.stderr,
+            )
+            return 3
         if getattr(args, "now", None) is not None:
             parse_iso(args.now, UTC)  # Validate syntax before early returns or file writes.
+            # 时钟层自己只在 RTC_TEST=1 下接受注入；非测试环境调用即空操作。
+            rtc_clock.set_test_now(args.now)
         rc = cast(int, args.func(args))
         if rc == 0 and not getattr(args, "dry_run", False):
             _sync_routine_truth_if_writer(args.func, args)
@@ -5280,3 +5343,6 @@ def main(argv: list[str] | None = None) -> int:
     except Conflict as e:
         print(f"状态冲突：{e}", file=sys.stderr)
         return 2
+    except rtc_clock.ClockUnavailable:
+        print("拒绝使用本机时间：外部 NTP 不可用", file=sys.stderr)
+        return 3

@@ -36,6 +36,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rtc_clock  # noqa: E402
 import rtc_core as core  # noqa: E402
 
 
@@ -262,7 +263,7 @@ def export_calendar(workspace: Path) -> str:
         "METHOD:PUBLISH",
         "X-WR-CALNAME:RTC 行程归档",
     ]
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    stamp = rtc_clock.utcnow().strftime("%Y%m%dT%H%M%SZ")
     lines.append(f"DTSTAMP:{stamp}")
 
     windows = (state or {}).get("windows") or []
@@ -536,7 +537,7 @@ def _normalize_dtstamp(raw: Any) -> str:
             return dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         except (TypeError, ValueError):
             pass
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return rtc_clock.utcnow().strftime("%Y%m%dT%H%M%SZ")
 
 
 def _prop(name: str, value: str, params: dict[str, str] | None = None) -> str:

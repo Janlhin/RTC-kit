@@ -36,7 +36,7 @@ import rtc_ics as ics  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, RTC_TEST="1", PYTHONIOENCODING="utf-8")
 
 FIXTURE_DAY = "2026-11-30"
 FIXTURE_NOW = f"{FIXTURE_DAY}T06:00:00+08:00"
@@ -46,6 +46,20 @@ P1_BASE = "origin/main"
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _norm_status(name: str, out: str) -> str:
+    """黄金快照比对前剥掉 status JSON 的 clock 遥测块（口径同 P1/P5 快照助手）。"""
+    if name != "status":
+        return out
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return out
+    if isinstance(data, dict):
+        data.pop("clock", None)
+        return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)
+    return out
 
 
 def _run(cmd: list[str]) -> tuple[int, str, str]:
@@ -596,7 +610,7 @@ def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
     snap: dict[str, dict[str, str]] = {}
     for name, cmd in commands.items():
         rc, out, err = _run(cmd)
-        snap[name] = {"rc": str(rc), "stdout": _sha(out), "stderr": _sha(err)}
+        snap[name] = {"rc": str(rc), "stdout": _sha(_norm_status(name, out)), "stderr": _sha(err)}
     return snap
 
 
@@ -670,7 +684,11 @@ class TestOldCommandsByteIdentical(unittest.TestCase):
             base_snap: dict[str, dict[str, str]] = {}
             for name, cmd in commands_base.items():
                 rc, out, err = _run(cmd)
-                base_snap[name] = {"rc": str(rc), "stdout": _sha(out), "stderr": _sha(err)}
+                base_snap[name] = {
+                    "rc": str(rc),
+                    "stdout": _sha(_norm_status(name, out)),
+                    "stderr": _sha(err),
+                }
 
             mine_snap = _capture_five(ws_mine)
             for name in base_snap:

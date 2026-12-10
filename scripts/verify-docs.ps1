@@ -147,9 +147,9 @@ try {
                 $global:LASTEXITCODE = 0
             }
         }
-        @{ name = 'plan'; cmd = { & $py $rtc --workspace $ws plan --now '2026-11-17T06:00:00+08:00' } }
-        @{ name = 'due'; cmd = { & $py $rtc --workspace $ws due --now '2026-11-17T08:10:00+08:00' } }
-        @{ name = 'ack'; cmd = { & $py $rtc --workspace $ws ack --text '起了' --now '2026-11-17T08:11:00+08:00' } }
+        @{ name = 'plan'; cmd = { & $py $rtc --workspace $ws --allow-fake-time plan --now '2026-11-17T06:00:00+08:00' } }
+        @{ name = 'due'; cmd = { & $py $rtc --workspace $ws --allow-fake-time due --now '2026-11-17T08:10:00+08:00' } }
+        @{ name = 'ack'; cmd = { & $py $rtc --workspace $ws --allow-fake-time ack --text '起了' --now '2026-11-17T08:11:00+08:00' } }
         @{ name = 'status'; cmd = { & $py $rtc --workspace $ws status } }
         @{ name = 'metrics'; cmd = { & $py $rtc --workspace $ws metrics report } }
         @{ name = 'schedule'; cmd = { & $py $rtc --workspace $ws schedule '2026-11-17' } }

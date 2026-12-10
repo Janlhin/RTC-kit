@@ -32,7 +32,7 @@ import rtc_migrate as migrate  # noqa: E402
 
 RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, RTC_TEST="1", PYTHONIOENCODING="utf-8")
 
 FIXTURE_DAY = "2026-11-30"
 FIXTURE_NOW = f"{FIXTURE_DAY}T06:00:00+08:00"
@@ -399,6 +399,20 @@ def _run(cmd: list[str]) -> tuple[int, str, str]:
     return p.returncode, p.stdout, p.stderr
 
 
+def _norm_status(name: str, out: str) -> str:
+    """黄金快照比对前剥掉 status JSON 的 clock 遥测块（口径同 P1/P5 快照助手）。"""
+    if name != "status":
+        return out
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return out
+    if isinstance(data, dict):
+        data.pop("clock", None)
+        return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)
+    return out
+
+
 def _five(rtc: Path, report: Path, ws: Path) -> dict[str, dict[str, str]]:
     """拍五条旧命令的退出码 / stdout / stderr 的 SHA256 快照。"""
     cmds: dict[str, list[str]] = {
@@ -413,7 +427,7 @@ def _five(rtc: Path, report: Path, ws: Path) -> dict[str, dict[str, str]]:
         rc, out, err = _run(cmd)
         snap[name] = {
             "rc": hashlib.sha256(str(rc).encode("utf-8")).hexdigest(),
-            "stdout": hashlib.sha256(out.encode("utf-8")).hexdigest(),
+            "stdout": hashlib.sha256(_norm_status(name, out).encode("utf-8")).hexdigest(),
             "stderr": hashlib.sha256(err.encode("utf-8")).hexdigest(),
         }
     return snap

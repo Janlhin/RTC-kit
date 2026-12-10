@@ -125,7 +125,20 @@ class Lab:
         return self.run([sys.executable, str(self.rtc), "--workspace", str(self.ws)] + list(args), timeout)
 
     def rt_now(self, sub: str, when: str, *args, timeout=60):
-        return self.rt(sub, *args, "--now", when, timeout=timeout)
+        return self.run(
+            [
+                sys.executable,
+                str(self.rtc),
+                "--workspace",
+                str(self.ws),
+                "--allow-fake-time",
+                sub,
+                *args,
+                "--now",
+                when,
+            ],
+            timeout,
+        )
 
     def status(self) -> dict:
         p = self.rt("status", "--json")
@@ -550,6 +563,7 @@ def suite(lab: Lab) -> None:
                     str(lab.rtc),
                     "--workspace",
                     str(lab.ws),
+                    "--allow-fake-time",
                     "due",
                     "--now",
                     "2026-12-02T09:00",

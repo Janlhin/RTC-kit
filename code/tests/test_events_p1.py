@@ -38,7 +38,7 @@ RTC = REPO / "code" / "rtc.py"
 REPORT = REPO / "code" / "rtc_report.py"
 MIGRATE = REPO / "code" / "rtc_migrate.py"
 EVENT_SCHEMA = REPO / "contract" / "event.schema.json"
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8")
+ENV = dict(os.environ, RTC_TEST="1", PYTHONIOENCODING="utf-8")
 
 FIXTURE_DAY = "2026-11-30"
 FIXTURE_NOW = f"{FIXTURE_DAY}T06:00:00+08:00"
@@ -54,6 +54,24 @@ except ImportError:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _norm_status(name: str, out: str) -> str:
+    """黄金快照比对前剥掉 status JSON 的 clock 遥测块。
+
+    时钟来源 / offset / 健康计数随探测批次漂移，不属于业务载荷；这些快照只守卫
+    业务字段逐字节一致，因此哈希前先拿掉 ``clock`` 键并做规范序列化。
+    """
+    if name != "status":
+        return out
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return out
+    if isinstance(data, dict):
+        data.pop("clock", None)
+        return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)
+    return out
 
 
 def _fixture_routine() -> dict:
@@ -649,7 +667,7 @@ def _capture_five(ws: Path) -> dict[str, dict[str, str]]:
         rc, out, err = _run(cmd)
         snap[name] = {
             "rc": _sha(str(rc)),
-            "stdout": _sha(out),
+            "stdout": _sha(_norm_status(name, out)),
             "stderr": _sha(err),
             "rc_value": str(rc),
         }
