@@ -2679,6 +2679,19 @@ def _due_eval(
             print(f"due: 写入冲突（{e}），提前提醒本次静默，下一 tick 重试", file=sys.stderr)
             raise _DueConflict() from e
         _record_history(state, routine, kind=hist_kind, window=pre_hit["id"], note=pre_cand["label"], ts=now)
+        # 同一 tick 里过期转 missed 的窗口已随这次写盘提交：也要留痕，否则回放会
+        # 停在 ringing / pending（与下面普通链路的 PR #110 复审 P2 同一口径）。
+        for wid, prior in missed_changes:
+            after = next((x for x in state["windows"] if x["id"] == wid), None)
+            audit.record(
+                "due-missed",
+                wid,
+                actor=audit.ACTOR_PROGRAM,
+                source="due",
+                old={"window": prior},
+                new=_audit_state_change(state, after),
+                ts=now,
+            )
         audit.record(
             audit_action,
             pre_hit["id"],
