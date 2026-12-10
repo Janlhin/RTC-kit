@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workspace", required=True)
     p.add_argument("--date", help="覆盖「今天」，默认取系统当天（测试用）")
     args = p.parse_args(argv)
+    core.set_workspace(Path(args.workspace))
 
     try:
         if args.date:
