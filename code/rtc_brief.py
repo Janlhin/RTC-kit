@@ -644,7 +644,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if timetable["recurring"] == 0:
         print(
             f"  ⚠ 时刻表里没有日常窗口（一次性 {timetable['oneOff']} 条）——"
-            "今天能响，明天不会自动排；改时刻表见 rules/routines.md"
+            "今天能响，明天不会自动排；改时刻表见 rules/routines.json"
         )
     hb = core.read_heartbeat()
     hb_attempt = core.read_heartbeat_attempt()

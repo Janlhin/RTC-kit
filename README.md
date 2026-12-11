@@ -196,7 +196,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 
 | 包内 | 装到工作区后 | 说明 |
 |---|---|---|
-| `rules/routines.example.md` | `rules/routines.md` | 填好占位符的时刻表，唯一「何时响」真相源 |
+| `rules/routines.example.md` | `rules/routines.json` | 填好占位符的时刻表，唯一「何时响」真相源 |
 | `rules/priority-map.md` | `rules/priority-map.md` | 直接复制 |
 | `rules/auto-resolver.md` | `rules/auto-resolver.md` | 直接复制 |
 | `rules/formats.md` | `rules/formats.md` | 直接复制 |

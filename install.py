@@ -454,7 +454,7 @@ def smoke_blocked_reason(workspace: Path) -> str | None:
     if summary["recurring"] == 0:
         return (
             f"时刻表里没有日常窗口（一次性 {summary['oneOff']} 条）——"
-            "自检会绿，但明天不会自动排；先把日常窗口补回 rules/routines.md"
+            "自检会绿，但明天不会自动排；先把日常窗口补回 rules/routines.json"
         )
     return None
 
@@ -688,7 +688,7 @@ def run(args: argparse.Namespace) -> int:
         if summary and summary["recurring"] == 0:
             print(
                 f"[install] ⚠ 时刻表只有一次性提醒（{summary['oneOff']} 条），没有日常窗口："
-                "明天不会自动排，先按 rules/routines.md 补回日常窗口",
+                "明天不会自动排，先按 rules/routines.json 补回日常窗口",
                 file=sys.stderr,
             )
 
