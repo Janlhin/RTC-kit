@@ -188,7 +188,7 @@ hermes project list
 | 有项目但 `primary` 不是你的工作区 | 绑错地方了 | `hermes project set-primary <项目> "<WORKSPACE_DIR>"` |
 | 项目对、仍答错 | 模型没读 `AGENTS.md` 的行程区块 | 见下一节 |
 
-**为什么模板会骗人：** 仓库里 `rules/routines.example.md` 是**说明书**（11 KB，
+**为什么模板会骗人：** 仓库里 `rules/routines.example.md` 是**说明书**（约 18.9 KiB，
 带各种提醒类型的写法），不是运行配置。真配置只有一份：`rules/routines.json`。
 模型读到前者会非常自信地宣布"你什么都没配"——这句话本身没有任何依据。
 
