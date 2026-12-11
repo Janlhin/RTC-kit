@@ -4,7 +4,7 @@
 
 | 文件 | 角色 | 依赖 |
 |---|---|---|
-| `rtc.py` | 兼容入口（薄壳）：`python rtc.py …` 与 `import rtc` 都照旧 | Python 3.10+，仅标准库 |
+| `rtc.py` | 兼容入口（薄壳）：`python rtc.py …` 与 `import rtc` 都照旧 | Python 3.11+，仅标准库 |
 | `rtc_core.py` | 契约校验、锁与原子写、`plan` / `due` / `ack` / 改期类命令、CLI 与 `main()` | 仅标准库 |
 | `rtc_archive.py` | 每日多盘 zip 备份、按天 git 归档 | 仅标准库 |
 | `rtc_metrics.py` | 指标账本：建表 / 同步 / 导出 / report | 仅标准库 |
