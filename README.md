@@ -203,10 +203,13 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `templates/AGENTS.example.md` | `AGENTS.md` | 追加或替换入口文件 |
 | `templates/USER.example.md` | `USER.md` | 填自己的信息 |
 | `templates/TOOLS.example.md` | `TOOLS.md` | 填本机事实 |
+| `templates/SOUL.example.md` | `SOUL.md` | 管家的定位与说话方式（宿主支持人格文件时放置） |
+| `templates/HEARTBEAT.example.md` | `HEARTBEAT.md` | 心跳通道的说明位，正文故意留空 |
 | `templates/tasks.example.md` | `tasks.md` | 之后由你增删任务 |
 | `contract/examples/alarms.example.json` | `{{STATE_DIR}}/alarms.json` | 运行时状态，不入库 |
 | — | `{{STATE_DIR}}/audit.jsonl` | 只追加审计流（事件溯源），运行时生成，不入库；追溯/回放用，不是真相源 |
 | `contract/examples/tasks.example.json` | 可选 | 逻辑结构的机器可读示例 |
+| `contract/examples/routines.example.json` | 可选 | 时刻表结构的机器可读示例，与契约 schema 对齐；部署读的是 `rules/routines.json` |
 | `code/rtc.py` | `{{CODE_DIR}}/rtc.py` | 提醒主链路：plan / due / ack / status / metrics / backup |
 | `code/metrics.mjs` | `{{CODE_DIR}}/metrics.mjs` | 统计旁路，可选 |
 | `skills/*/SKILL.md` | `skills/<name>/SKILL.md` | 由运行时加载 |
