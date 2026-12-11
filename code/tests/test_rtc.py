@@ -6990,6 +6990,100 @@ class TestPreRemind(RtcCase):
         self.assertNotIn("提前提醒", out, "过了 start 就不再补发提前提醒")
 
 
+class TestPreRemindSameTick(RtcCase):
+    """预提醒与同 tick 的普通命中一并投递，互不吞没。"""
+
+    def _routine(self, with_pre=True, with_normal=True):
+        r = base_routine()
+        wins = []
+        if with_pre:
+            wins.append(
+                {
+                    "id": "early",
+                    "label": "提前提醒项",
+                    "start": "23:00",
+                    "end": "23:25",
+                    "intervalMin": 5,
+                    "expectFires": 6,
+                    "ackHints": ["好了"],
+                    "preRemind": "30m",
+                }
+            )
+        if with_normal:
+            wins.append(
+                {
+                    "id": "due",
+                    "label": "到点提醒项",
+                    "start": "22:30",
+                    "end": "22:31",
+                    "intervalMin": 1,
+                    "expectFires": 2,
+                    "ackHints": ["好了"],
+                }
+            )
+        r["alarmWindows"] = wins
+        self.write_routine(r)
+
+    def audit(self) -> list[dict]:
+        p = self.ws / "state" / "audit.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_pre_remind_and_normal_hit_same_tick(self):
+        self._routine()
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-11-10T22:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        blocks = [b for b in out.split("\n\n") if b.strip()]
+        self.assertEqual(len(blocks), 2, f"同一 tick 两类都要出：{out!r}")
+        self.assertTrue(any("提前提醒" in b for b in blocks), out)
+        self.assertTrue(any("到点提醒项" in b for b in blocks), out)
+
+        early = self.window("early")
+        due = self.window("due")
+        self.assertEqual(early["fireCount"], 0, "预提醒不占 fireCount")
+        self.assertTrue(early["preRemindFiredAt"], "预提醒标记要落账")
+        self.assertEqual(due["fireCount"], 1, "普通命中正常 fireCount+1")
+
+        actions = [a["action"] for a in self.audit()]
+        self.assertEqual(actions.count("due-pre-remind"), 1)
+        self.assertEqual(actions.count("due-fire"), 1)
+
+        con = sqlite3.connect(self.ws / "state" / "history.db")
+        try:
+            pre_events = con.execute(
+                "SELECT COUNT(*) FROM events WHERE kind='pre-remind' AND window_id='early'"
+            ).fetchone()[0]
+            daily = dict(
+                con.execute("SELECT window_id, fired FROM daily WHERE date='2026-11-10'").fetchall()
+            )
+        finally:
+            con.close()
+        self.assertEqual(pre_events, 1)
+        self.assertEqual(daily.get("early"), 0)
+        self.assertEqual(daily.get("due"), 1)
+
+    def test_only_pre_remind(self):
+        self._routine(with_normal=False)
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-11-10T22:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        lines = [x for x in out.splitlines() if x.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("提前提醒", out)
+        self.assertNotIn("到点提醒项", out)
+        self.assertEqual(self.window("early")["fireCount"], 0)
+
+    def test_only_normal_hit(self):
+        self._routine(with_pre=False)
+        self.cli("plan", now="2026-11-10T06:00:00+08:00")
+        rc, out, err = self.cli("due", now="2026-11-10T22:30:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("到点提醒项", out)
+        self.assertEqual(self.window("due")["fireCount"], 1)
+
+
 class TestDdlLadder(RtcCase):
     """FR-1.5 截止阶梯：24h/12h 各响一次，跨日不补响，重复 due 不重复投递。"""
 
