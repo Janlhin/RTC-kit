@@ -298,7 +298,7 @@ python code/tests/test_rtc.py                          # 直接跑
 python -m unittest discover -s code/tests -v           # 或用 discover
 ```
 
-零外部依赖，只用标准库。契约相关的两个用例需要 `jsonschema`，没装就自动跳过。
+零外部依赖，只用标准库。契约相关的用例（按测试模块计 3 个：`test_rtc.py`、`test_events_p1.py`、`test_migrate_ics.py`）需要 `jsonschema`，没装就自动跳过。
 
 改了 `rtc.py` 或契约之后先跑这个；**新增行为必须配一条用例**。
 
