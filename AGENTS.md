@@ -65,7 +65,7 @@
 - `README.md` —— 这是什么、怎么跑、验收标准、已知限制
 - `DECISIONS.md` —— 追加式决策日志（含被否决方案与理由）
 - `TASKS.md` —— 任务队列与待裁决台账（完成判据必须可机器判定）
-- `MANIFEST.md` —— 第三方来源登记（URL / SHA256 / 用途 / 许可结论）
+- `MANIFEST.md` —— 第三方来源登记（名称 / 来源 / 版本 / SHA256 / 用途 / 许可结论）
 - `docs/architecture.md` —— 分层与职责边界
 - `docs/contributing.md` —— 怎么改、占位符怎么填
 - `docs/troubleshooting.md` —— 故障处置与备份恢复

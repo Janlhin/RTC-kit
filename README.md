@@ -181,7 +181,7 @@ $env:PYTHON = "C:\path\to\venv\Scripts\python.exe"
 | `AGENTS.md` | AI 协作约束（只放入口、禁止清单与链接） |
 | `DECISIONS.md` | 决策日志（含被否决方案与理由） |
 | `TASKS.md` | 任务队列与待裁决台账 |
-| `MANIFEST.md` | 第三方来源登记（URL / 版本 / 许可结论） |
+| `MANIFEST.md` | 第三方来源登记（名称 / 来源 / 版本 / SHA256 / 用途 / 许可结论） |
 | `LICENSE` | AGPL-3.0（仅适用于本仓库原创内容） |
 | `docs/architecture.md` | 分层架构、职责边界、为什么这样切、演进路径 |
 | `docs/behavior-contract.md` | 业务契约：plan → due → ack → rollover 的状态转换、输出/退出码、冲突与空日 |
