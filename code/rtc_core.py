@@ -2419,15 +2419,47 @@ def _pre_fire_candidates(w: dict[str, Any], now: datetime) -> list[dict[str, Any
     return cands
 
 
-def _dry_run_shadow() -> Path:
-    """把真实工作区整份复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
+# dry-run 影子副本不搬的目录：判定链路一行都不读它们，搬了只是白等 IO。
+# ``archive/`` 是旧版按日期留的完整快照（只被备份工具清理/统计，不进 plan/due 判定）；
+# ``.git/`` 是 gitarchive 的仓库；``__pycache__`` 与 ``*.pyc`` 是解释器缓存。
+_DRY_RUN_IGNORE_DIRS = frozenset({".git", "__pycache__"})
 
-    副本与真实工作区一一对应：判定读的是真实时刻表 / 账本，推演中要写出去的
-    状态、历史、审计、心跳、简报块都只碰副本，真实文件一个字节不动。
+# ``state/backups/`` 只保留这一份：时刻表被写坏时 ``_restore_from_last_backup``
+# 会读它自愈，属于判定输入；同目录的 tasks 底稿 / 坏件 / 手改证据都只是留痕。
+_DRY_RUN_KEEP_BACKUP = "routines.program-last.json"
+
+
+def _dry_run_ignore(dir_path: str, names: list[str]) -> set[str]:
+    """``shutil.copytree`` 的 ignore：甩掉判定不读的历史、版本库与缓存。"""
+    try:
+        rel = Path(dir_path).resolve().relative_to(WORKSPACE.resolve())
+    except (OSError, ValueError):
+        rel = Path()
+    ignored = {n for n in names if n in _DRY_RUN_IGNORE_DIRS or n.endswith(".pyc")}
+    if rel == Path("."):
+        ignored.add("archive")
+    elif rel == Path("state"):
+        # 整目录先跳过，下面只把自愈要读的那份底稿补拷回来。
+        ignored.add("backups")
+    return ignored
+
+
+def _dry_run_shadow() -> Path:
+    """把工作区复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
+
+    副本与真实工作区对齐：判定读的是真实时刻表 / 账本，推演中要写出去的状态、
+    历史、审计、心跳、简报块都只碰副本，真实文件一个字节不动。旧归档、git 仓库、
+    Python 缓存这些判定不读的大块数据不搬（见 ``_dry_run_ignore``），但时刻表自愈
+    依赖的 ``state/backups/routines.program-last.json`` 必须补进来。
     """
     shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-"))
     if WORKSPACE.exists():
-        shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True)
+        shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True, ignore=_dry_run_ignore)
+        keep = WORKSPACE / "state" / BACKUP_DIR / _DRY_RUN_KEEP_BACKUP
+        if keep.is_file():
+            dest = shadow / "state" / BACKUP_DIR
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(keep, dest / _DRY_RUN_KEEP_BACKUP)
     return shadow
 
 
