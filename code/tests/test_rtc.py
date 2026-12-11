@@ -2476,6 +2476,109 @@ class TestExternalAck(RtcCase):
         self.assertIn("--event-id", err)
 
 
+class TestAckCurrentDay(RtcCase):
+    """外部回调 --date 必须落在配置时区当天：跨日拒绝（rc=4），同日放行，带偏移 now 按配置时区换算日期。"""
+
+    def _plan(self, now: str, tz: str = "Asia/Shanghai", offset: str = "+08:00"):
+        r = base_routine()
+        r["timezone"] = tz
+        r["tzOffset"] = offset
+        r["alarmWindows"] = [
+            {
+                "id": "noon",
+                "label": "午间",
+                "start": "12:00",
+                "end": "12:25",
+                "intervalMin": 5,
+                "expectFires": 6,
+                "ackHints": ["好了"],
+            }
+        ]
+        self.write_routine(r)
+        self.cli("plan", now=now)
+
+    def _ack(self, *args, now: str):
+        return self.cli("ack", *args, now=now)
+
+    def test_cross_day_rejected_before_write(self):
+        # 昨天的账本按昨天日期配今天 now：当日校验挡下，rc=4，状态不被改写
+        self._plan("2026-05-10T11:59:00+08:00")
+        rc, _, err = self._ack(
+            "--window",
+            "noon",
+            "--date",
+            "2026-05-10",
+            "--source",
+            "external",
+            "--event-id",
+            "evt-1",
+            now="2026-05-11T09:10:00+08:00",
+        )
+        self.assertEqual(rc, 4, err)
+        self.assertIn("2026-05-11", err)
+        self.assertEqual(self.window("noon")["state"], "pending")
+
+    def test_same_day_ack_succeeds(self):
+        self._plan("2026-05-10T11:59:00+08:00")
+        rc, out, err = self._ack(
+            "--window",
+            "noon",
+            "--date",
+            "2026-05-10",
+            "--source",
+            "external",
+            "--event-id",
+            "evt-1",
+            now="2026-05-10T12:01:00+08:00",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        self.assertEqual(self.window("noon")["state"], "acked")
+
+    def test_offset_now_date_resolved_in_configured_zone(self):
+        # now 带 +00:00 偏移：04:01Z 折成 Asia/Shanghai 是 12:01，当日 11-19，按配置时区放行
+        self._plan("2026-11-19T04:01:00+00:00")
+        rc, _, err = self._ack(
+            "--window",
+            "noon",
+            "--date",
+            "2026-11-19",
+            "--source",
+            "external",
+            "--event-id",
+            "evt-1",
+            now="2026-11-19T04:01:00+00:00",
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("noon")["state"], "acked")
+
+    def test_offset_now_not_judged_by_utc_date(self):
+        # UTC 日期 05-10、配置时区（+08）当地已是 05-11：当日按配置时区算，拒绝 05-10，账本不改写
+        self._plan("2026-05-10T23:30:00+08:00")
+        before = self.state()
+        rc, _, err = self._ack(
+            "--window",
+            "noon",
+            "--date",
+            "2026-05-10",
+            "--source",
+            "external",
+            "--event-id",
+            "evt-1",
+            now="2026-05-10T17:30:00+00:00",
+        )
+        self.assertEqual(rc, 4, err)
+        self.assertIn("2026-05-11", err)
+        self.assertEqual(self.state(), before)
+
+    def test_manual_ack_without_date_unaffected(self):
+        # 手动 ack 不传 --date，不走当日校验，行为不变
+        self._plan("2026-05-10T11:59:00+08:00")
+        rc, _, err = self._ack("--window", "noon", now="2026-05-10T12:01:00+08:00")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.window("noon")["state"], "acked")
+
+
 class TestAckSnooze(RtcCase):
     """FR-1.6：ack --snooze 只平移今天这一次，不重排整个重复事件。"""
 
@@ -7055,9 +7158,7 @@ class TestPreRemindSameTick(RtcCase):
             pre_events = con.execute(
                 "SELECT COUNT(*) FROM events WHERE kind='pre-remind' AND window_id='early'"
             ).fetchone()[0]
-            daily = dict(
-                con.execute("SELECT window_id, fired FROM daily WHERE date='2026-11-10'").fetchall()
-            )
+            daily = dict(con.execute("SELECT window_id, fired FROM daily WHERE date='2026-11-10'").fetchall())
         finally:
             con.close()
         self.assertEqual(pre_events, 1)

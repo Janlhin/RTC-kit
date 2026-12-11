@@ -2925,6 +2925,13 @@ def cmd_ack(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 4
+        today = now.astimezone(tz).date().isoformat()
+        if args.date != today:
+            print(
+                f"ack: 配置时区今天是 {today}，不能按 {args.date} 结束窗口",
+                file=sys.stderr,
+            )
+            return 4
 
     if args.event_id:
         for w in state["windows"]:
