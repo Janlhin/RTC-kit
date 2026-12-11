@@ -15,9 +15,9 @@
   5. （可选 --smoke）注入一条两分钟后的一次性提醒，轮询确认它真的触发了。
 
 用法：
-  python install.py --workspace C:/path/to/rtc-workspace [--smoke] [--with-host]
-                   [--harness-scripts-dir DIR] [--harness-skills-dir DIR]
-                   [--code-src DIR] [--tz-offset "+08:00"]
+  python install.py --workspace C:/path/to/rtc-workspace [--smoke] [--smoke-wait SEC]
+                   [--with-host] [--harness-scripts-dir DIR] [--harness-skills-dir DIR]
+                   [--skills-category NAME] [--code-src DIR] [--tz-offset "+08:00"]
                    [--dry-run] [--force] [--setup-cron] [--no-ics] [--no-git]
 
 说明：
