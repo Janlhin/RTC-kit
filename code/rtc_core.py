@@ -2444,7 +2444,7 @@ def _dry_run_ignore(dir_path: str, names: list[str]) -> set[str]:
     return ignored
 
 
-def _dry_run_shadow() -> Path:
+def _dry_run_shadow(parent: str | None = None) -> Path:
     """把工作区复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
 
     副本与真实工作区对齐：判定读的是真实时刻表 / 账本，推演中要写出去的状态、
@@ -2452,7 +2452,7 @@ def _dry_run_shadow() -> Path:
     Python 缓存这些判定不读的大块数据不搬（见 ``_dry_run_ignore``），但时刻表自愈
     依赖的 ``state/backups/routines.program-last.json`` 必须补进来。
     """
-    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-"))
+    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-", dir=parent))
     if WORKSPACE.exists():
         shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True, ignore=_dry_run_ignore)
         keep = WORKSPACE / "state" / BACKUP_DIR / _DRY_RUN_KEEP_BACKUP
@@ -2460,6 +2460,10 @@ def _dry_run_shadow() -> Path:
             dest = shadow / "state" / BACKUP_DIR
             dest.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(keep, dest / _DRY_RUN_KEEP_BACKUP)
+    # 备份配置只控制外部副作用，不是提醒判定输入；预演不得沿用绝对路径或远端。
+    backup = shadow / "rules" / "backup.json"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_text("{}", encoding="utf-8")
     return shadow
 
 
@@ -2491,6 +2495,18 @@ def _dry_run_diff(pre: dict[str, Any] | None, post: dict[str, Any] | None) -> li
 
 
 def cmd_due(args: argparse.Namespace) -> int:
+    if not getattr(args, "dry_run", False):
+        return _cmd_due(args)
+    real_ws = WORKSPACE
+    with tempfile.TemporaryDirectory(prefix="rtc-preview-") as parent:
+        try:
+            set_workspace(_dry_run_shadow(parent))
+            return _cmd_due(args)
+        finally:
+            set_workspace(real_ws)
+
+
+def _cmd_due(args: argparse.Namespace) -> int:
     """due 入口：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
 
     `_due_eval` 的所有 return 0（含「正确判定为静默」）都算判定完整走完；
@@ -2499,12 +2515,10 @@ def cmd_due(args: argparse.Namespace) -> int:
 
     `--dry-run` 把整份工作区复制到临时影子目录再跑同一套判定：账本 / 历史 /
     审计 / 心跳 / 简报块的写入全部落在副本里，真实工作区字节不动，只在 stdout
-    说明本来会写什么。
+    说明本来会写什么。切换与还原工作区由 ``cmd_due`` 的外层负责，这里只认当下
+    的 ``WORKSPACE``。
     """
     dry_run = bool(getattr(args, "dry_run", False))
-    real_ws = WORKSPACE
-    if dry_run:
-        set_workspace(_dry_run_shadow())
     routine = load_routine()
     for line in take_notices():
         print(line)
@@ -2524,8 +2538,6 @@ def cmd_due(args: argparse.Namespace) -> int:
         # 但自检不能借这次机会投递告警：它对账的是旧账本，喊出来的多半是假警报。
         # 对外仍是空 stdout + 退出 0。
         touch_heartbeat(now, ok=True)
-        if dry_run:
-            set_workspace(real_ws)
         return 0
     if rc == 0:
         # 自检跟着 due 走：plan 一天只跑一次，崩了 due 还活着。
@@ -2543,7 +2555,6 @@ def cmd_due(args: argparse.Namespace) -> int:
         )
         for line in _dry_run_diff(pre_state, post_state):
             print(f"[dry-run] {line}")
-        set_workspace(real_ws)
     return rc
 
 
