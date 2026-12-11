@@ -40,6 +40,8 @@ import rtc_audit as audit
 import rtc_brief as brief
 import rtc_event_cmd as event_cmd
 import rtc_history as hist
+import rtc_ics as ics
+import rtc_ics_sync as ics_sync
 import rtc_metrics as metrics
 import rtc_occurrence as occurrence
 import rtc_query as query
@@ -464,6 +466,7 @@ _ROUTINE_KEYS = ("version", "alarmWindows", "dateTypes")
 _WINDOW_KEYS = frozenset(
     {
         "ackHints",
+        "ackPolicy",
         "canceled",
         "checklist",
         "checklistRepeat",
@@ -508,9 +511,21 @@ def parse_duration_minutes(value: Any, *, field: str, window_id: str | None = No
     return n if m.group(2) == "m" else n * 60
 
 
+ACK_POLICIES = ("required", "none", "optional")
+
+
+def ack_policy(w: dict[str, Any]) -> str:
+    """窗口确认策略；缺字段 / 非法值一律按 required 兜底（旧行为不变）。"""
+    policy = w.get("ackPolicy")
+    return policy if policy in ("none", "optional") else "required"
+
+
 def _check_window_policy(w: dict[str, Any]) -> None:
     """提前提醒 / 阶梯策略的形状校验。缺省字段不参与判定，旧配置行为不变。"""
     wid = w.get("id")
+    policy = w.get("ackPolicy")
+    if policy is not None and policy not in ACK_POLICIES:
+        raise Validation(f"窗口 {wid or '?'} 的 ackPolicy 应为 required | none | optional，实际是 {policy!r}")
     if w.get("preRemind") is not None:
         parse_duration_minutes(w["preRemind"], field="preRemind", window_id=wid)
     ladder = w.get("ddlLadder")
@@ -1362,7 +1377,7 @@ def build_windows(
             "ackedAt": None,
             "ackText": None,
             "missedAt": None,
-            "missedReason": "late_plan" if expired else None,
+            "missedReason": ("late_plan" if expired and ack_policy(w) not in ("none", "optional") else None),
             "ackHint": (w.get("ackHints") or ["知道了"])[0],
             "format": w.get("format"),
             "oneOff": one_off or is_review,
@@ -1373,6 +1388,8 @@ def build_windows(
             "checked": [],
         }
         # 策略字段只在配置了才落状态：旧配置的账本形状与旧版逐字节一致。
+        if w.get("ackPolicy"):
+            entry["ackPolicy"] = w["ackPolicy"]
         if w.get("preRemind"):
             entry["preRemind"] = w["preRemind"]
             entry["preRemindFiredAt"] = None
@@ -1596,8 +1613,14 @@ def rollover(old: dict[str, Any] | None, today_iso: str) -> list[dict[str, Any]]
         state = w.get("state")
         reason = w.get("missedReason")
         if state in {"pending", "ringing"}:
-            state = "missed"
-            reason = reason or "day_rollover"
+            if ack_policy(w) in ("none", "optional"):
+                # 播报型 / 可选确认：日切仍未回话不算漏响；已投递记 delivered，
+                # 没响过记 skipped。
+                state = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
+                reason = None
+            else:
+                state = "missed"
+                reason = reason or "day_rollover"
         hist.append(
             {
                 "date": plan_date,
@@ -2419,18 +2442,98 @@ def _pre_fire_candidates(w: dict[str, Any], now: datetime) -> list[dict[str, Any
     return cands
 
 
+# dry-run 影子副本不搬的目录：判定链路一行都不读它们，搬了只是白等 IO。
+# ``archive/`` 是旧版按日期留的完整快照（只被备份工具清理/统计，不进 plan/due 判定）；
+# ``.git/`` 是 gitarchive 的仓库；``__pycache__`` 与 ``*.pyc`` 是解释器缓存。
+_DRY_RUN_IGNORE_DIRS = frozenset({".git", "__pycache__"})
+
+# ``state/backups/`` 只保留这一份：时刻表被写坏时 ``_restore_from_last_backup``
+# 会读它自愈，属于判定输入；同目录的 tasks 底稿 / 坏件 / 手改证据都只是留痕。
+_DRY_RUN_KEEP_BACKUP = "routines.program-last.json"
+
+
+def _dry_run_ignore(dir_path: str, names: list[str]) -> set[str]:
+    """``shutil.copytree`` 的 ignore：甩掉判定不读的历史、版本库与缓存。"""
+    try:
+        rel = Path(dir_path).resolve().relative_to(WORKSPACE.resolve())
+    except (OSError, ValueError):
+        rel = Path()
+    ignored = {n for n in names if n in _DRY_RUN_IGNORE_DIRS or n.endswith(".pyc")}
+    if rel == Path("."):
+        ignored.add("archive")
+    elif rel == Path("state"):
+        # 整目录先跳过，下面只把自愈要读的那份底稿补拷回来。
+        ignored.add("backups")
+    return ignored
+
+
+def _dry_run_shadow() -> Path:
+    """把工作区复制到临时目录；``due --dry-run`` 的落盘动作全部落在副本里。
+
+    副本与真实工作区对齐：判定读的是真实时刻表 / 账本，推演中要写出去的状态、
+    历史、审计、心跳、简报块都只碰副本，真实文件一个字节不动。旧归档、git 仓库、
+    Python 缓存这些判定不读的大块数据不搬（见 ``_dry_run_ignore``），但时刻表自愈
+    依赖的 ``state/backups/routines.program-last.json`` 必须补进来。
+    """
+    shadow = Path(tempfile.mkdtemp(prefix="rtc-dryrun-"))
+    if WORKSPACE.exists():
+        shutil.copytree(WORKSPACE, shadow, dirs_exist_ok=True, ignore=_dry_run_ignore)
+        keep = WORKSPACE / "state" / BACKUP_DIR / _DRY_RUN_KEEP_BACKUP
+        if keep.is_file():
+            dest = shadow / "state" / BACKUP_DIR
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(keep, dest / _DRY_RUN_KEEP_BACKUP)
+    return shadow
+
+
+def _dry_run_diff(pre: dict[str, Any] | None, post: dict[str, Any] | None) -> list[str]:
+    """对比推演前后的账本窗口，列出「本来会写什么、为什么」。"""
+    lines: list[str] = []
+    if not post:
+        lines.append("本来不会生成账本变更（没有可推演的状态）。")
+        return lines
+    pre_wins = {w["id"]: w for w in (pre or {}).get("windows", [])}
+    for w in post.get("windows", []):
+        before = pre_wins.get(w["id"])
+        label = w.get("label") or w["id"]
+        fires = int(w.get("fireCount") or 0)
+        state = str(w.get("state"))
+        reason = str(w.get("missedReason") or "")
+        if before is None:
+            lines.append(f"本来会排进账本：{label}（{state}）")
+            continue
+        before_fires = int(before.get("fireCount") or 0)
+        before_state = str(before.get("state"))
+        if fires > before_fires:
+            lines.append(f"本来会开火：{label}（第 {fires} 次）")
+        elif state == "missed":
+            lines.append(f"本来会记为 missed：{label}（{reason or 'window_expired'}）")
+        elif state != before_state:
+            lines.append(f"本来会收口：{label} {before_state} → {state}")
+    return lines
+
+
 def cmd_due(args: argparse.Namespace) -> int:
     """due 入口：先进心跳 attemptAt，判定完整走完才补 lastOkAt。
 
     `_due_eval` 的所有 return 0（含「正确判定为静默」）都算判定完整走完；
     异常（Validation / Conflict 冒泡到 main 的非 0 退出）不会走到 ok 标记，
     于是 lastOkAt 停在最后一次真正成功的判定上——这正是外部看门狗要读的值。
+
+    `--dry-run` 把整份工作区复制到临时影子目录再跑同一套判定：账本 / 历史 /
+    审计 / 心跳 / 简报块的写入全部落在副本里，真实工作区字节不动，只在 stdout
+    说明本来会写什么。
     """
+    dry_run = bool(getattr(args, "dry_run", False))
+    real_ws = WORKSPACE
+    if dry_run:
+        set_workspace(_dry_run_shadow())
     routine = load_routine()
     for line in take_notices():
         print(line)
     tz = resolve_tz(routine)
     now = parse_iso(args.now, tz) if args.now else now_for(routine)
+    pre_state = deepcopy(load_state()) if dry_run else None
     # 先记下「本次刷新之前」的心跳：自检要看的是上一次到底有没有判完，
     # 不能拿自己刚写的 attemptAt 冒充证据。
     hb_before = read_heartbeat()
@@ -2444,6 +2547,8 @@ def cmd_due(args: argparse.Namespace) -> int:
         # 但自检不能借这次机会投递告警：它对账的是旧账本，喊出来的多半是假警报。
         # 对外仍是空 stdout + 退出 0。
         touch_heartbeat(now, ok=True)
+        if dry_run:
+            set_workspace(real_ws)
         return 0
     if rc == 0:
         # 自检跟着 due 走：plan 一天只跑一次，崩了 due 还活着。
@@ -2453,6 +2558,15 @@ def cmd_due(args: argparse.Namespace) -> int:
             for line in self_check(state, now, heartbeat=(hb_before, hb_attempt_before)):
                 emit_alert_once("self:" + line, line, now)
         touch_heartbeat(now, ok=True)  # lastOkAt：判定完整走完（含静默）
+    if dry_run:
+        post_state = load_state()
+        print(
+            "[dry-run] 预演模式：以下判定在临时副本上推演；真实账本（alarms.json / "
+            "history.db / audit.jsonl / 心跳 / 简报块）一字节未写。"
+        )
+        for line in _dry_run_diff(pre_state, post_state):
+            print(f"[dry-run] {line}")
+        set_workspace(real_ws)
     return rc
 
 
@@ -2472,7 +2586,7 @@ def _due_message(
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             print(f"digest: 摘要生成失败（{type(e).__name__}: {e}），本次用普通提醒", file=sys.stderr)
         else:
-            if hit.get("expectFires", 1) > 1 and n < hit["expectFires"]:
+            if ack_policy(hit) != "none" and hit.get("expectFires", 1) > 1 and n < hit["expectFires"]:
                 lines.append(f"回复「{hit['ackHint']}」就不响了。")
             return lines
     head = f"{hit['label']} —— {now.strftime('%H:%M')}"
@@ -2507,8 +2621,8 @@ def _due_message(
         # 清单只在第一次响时教一遍怎么勾，之后靠「还剩 N 项」自己看
         if n == 1:
             lines.append(f"逐项说「{items[0]['label']}拿到了」；全部打完说「{hit['ackHint']}」")
-    elif hit.get("expectFires", 1) > 1 and (n == 1 or n == hit["expectFires"]):
-        # 只响一次的提醒：送达即完成，说「回复就不响了」纯属添乱。
+    elif ack_policy(hit) != "none" and hit.get("expectFires", 1) > 1 and (n == 1 or n == hit["expectFires"]):
+        # 只响一次 / 播报型提醒：送达即完成，说「回复就不响了」纯属添乱。
         # 会反复响的：第一次教一遍，最后一次再提醒一遍怎么停，中间靠「第 N 次」自己看。
         lines.append(f"回复「{hit['ackHint']}」就不响了。")
     return lines
@@ -2638,11 +2752,18 @@ def _due_eval(
                 else:
                     w["state"] = "skipped"
                     w["missedReason"] = "covered_by_receipt"
+                missed_changes.append((w["id"], prior))
+            elif ack_policy(w) in ("none", "optional"):
+                # 播报型 / 可选确认：开过口就算送到；一次都没响过记 skipped。
+                # 两种都不写 missedReason，不进漏响 / 欠着 / stats missed 口径（#171）。
+                w["state"] = "delivered" if int(w.get("fireCount", 0)) > 0 else "skipped"
+                w.pop("missedReason", None)
+                w.pop("missedAt", None)
             else:
                 w["state"] = "missed"
                 w["missedAt"] = now.isoformat()
                 w["missedReason"] = "window_expired"
-            missed_changes.append((w["id"], prior))
+                missed_changes.append((w["id"], prior))
             changed = True
 
     # 1b) 提前提醒 / 截止阶梯：锚点在普通 [start, end] 区间之外，单独判定、
@@ -2795,8 +2916,9 @@ def _due_eval(
         w["state"] = "ringing"
         w["fireCount"] = int(w["fireCount"]) + 1
         w["lastFiredAt"] = now.isoformat()
-        if w.get("oneOff"):
-            # 一次性提醒：送达即完成，不需要等确认（对应旧系统 deleteAfterRun 语义）
+        if w.get("oneOff") or ack_policy(w) == "none":
+            # 一次性提醒 / 播报型：送达即完成，不需要等确认（对应旧系统
+            # deleteAfterRun 语义；none 策略开火即收口，永不记 missed）。
             w["state"] = "delivered"
     state["rev"] = rev + 1
     try:
@@ -3925,6 +4047,8 @@ def cmd_add_window(args: argparse.Namespace) -> int:
         w["intervalMin"] = args.interval
     if args.ack:
         w["ackHints"] = list(args.ack)
+    if getattr(args, "ack_policy", None) is not None:
+        w["ackPolicy"] = args.ack_policy
     if getattr(args, "checklist", None) is not None:
         # 清单只能走命令写入：手改 routines.json 会触发 handedit 告警（#147）。
         w["checklist"] = [str(x).strip() for x in args.checklist if str(x).strip()]
@@ -4751,6 +4875,45 @@ def _today_for_tasks() -> date:
         return date.today()
 
 
+def cmd_rebuild_ics(args: argparse.Namespace) -> int:
+    """从影子账本幂等重建 ``calendar/<YYYY>.ics``；对账漂移或陈旧年份文件都用它收口。"""
+    try:
+        count = ics_sync.rebuild_ics_from_shadow(WORKSPACE)
+    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+        print(f"rebuild-ics: 重建失败（{type(e).__name__}: {e}）", file=sys.stderr)
+        return 3
+    print(f"rebuild-ics: 已从影子账本重建 {count} 条事件到 calendar/*.ics")
+    return 0
+
+
+# 时刻表写命令：成功落账后把窗口投影同步进 .ics 真相层（事件级命令由 event_cmd
+# 自己同步信封，这里只兜窗口级）。
+_ROUTINE_TRUTH_WRITERS = (
+    cmd_set_time,
+    cmd_add_window,
+    cmd_disable,
+    cmd_enable,
+    cmd_postpone,
+    cmd_cancel,
+)
+
+
+def _sync_routine_truth_if_writer(func: Callable[..., int], args: argparse.Namespace) -> None:
+    """时刻表写命令成功后同步 .ics；失败不回滚时刻表，下一次写命令自愈。
+
+    ``cancel`` / ``complete`` 同时挂窗口级与事件级：带 ``--uid`` / ``--alias`` 走
+    事件级，信封已由 ``event_cmd`` 自己同步，这里不再按窗口投影重建影子账本。
+    """
+    if func not in _ROUTINE_TRUTH_WRITERS:
+        return
+    if func in (cmd_cancel, cmd_complete) and (getattr(args, "uid", None) or getattr(args, "alias", None)):
+        return
+    try:
+        ics_sync.sync_routine_windows_to_ics(WORKSPACE)
+    except (ics.IcsError, ics.IcsConflict, OSError) as e:
+        print(f"routine: .ics 同步失败（{type(e).__name__}: {e}），下次写命令自愈", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="rtc", description="Rules_Todo_Cron 确定性核心")
     p.add_argument("--workspace", default=None)
@@ -4767,8 +4930,21 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--for-date", help="只预排指定日期（只能是明天）")
     sp.set_defaults(func=cmd_plan)
 
-    sd = sub.add_parser("due")
-    sd.add_argument("--now")
+    sd = sub.add_parser(
+        "due",
+        description="判定本次 tick 该不该响。注意：不带 --dry-run 时会真实写入账本"
+        "（alarms.json / history.db / 审计 jsonl / 心跳 / 简报块）；"
+        "要验证判定结果请加 --dry-run，它只在临时副本上推演、不落盘。",
+    )
+    sd.add_argument(
+        "--now",
+        help="覆盖当前时刻（ISO 8601）；传入后本命令仍会真实写账本，验证请用 --dry-run",
+    )
+    sd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只预演本次 tick 判定，不写账本 / 历史 / 审计 / 心跳（验证用）",
+    )
     sd.add_argument(
         "--bootstrap",
         action="store_true",
@@ -4941,6 +5117,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     saw.add_argument("--ack", action="append", help="确认词，可重复")
     saw.add_argument(
+        "--ack-policy",
+        dest="ack_policy",
+        choices=["required", "none", "optional"],
+        help="确认策略：required=必须确认（缺省）；none=播报型，开火即完成；optional=确认可选",
+    )
+    saw.add_argument(
         "--checklist",
         action="append",
         help="清单项，可重复；写入 window.checklist（不再手改 routines.json）",
@@ -5060,6 +5242,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     sexp.set_defaults(func=query.cmd_export)
 
+    srb = sub.add_parser(
+        "rebuild-ics",
+        help="从影子账本幂等重建 calendar/<YYYY>.ics（对账漂移 / 陈旧年份文件收口）",
+    )
+    srb.set_defaults(func=cmd_rebuild_ics)
+
     sb = sub.add_parser("brief")
     sb.add_argument("--now")
     sb.add_argument("--sync", action="store_true", help="同时刷新 AGENTS.md 的行程区块")
@@ -5095,7 +5283,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if getattr(args, "now", None) is not None:
             parse_iso(args.now, UTC)  # Validate syntax before early returns or file writes.
-        return cast(int, args.func(args))
+        rc = cast(int, args.func(args))
+        if rc == 0 and not getattr(args, "dry_run", False):
+            _sync_routine_truth_if_writer(args.func, args)
+        return rc
     except Validation as e:
         print(f"校验失败：{e}", file=sys.stderr)
         return 3

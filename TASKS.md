@@ -39,6 +39,10 @@
 | T-022 | todo | 周期事件 occurrence 展开：当前 `create --when` 只落账 `rrule` + 首个 `start`，`plan` / `due` 尚不展开后续 occurrence | P3 展开引擎接线：按 RRULE 生成命中槽位，接 plan/due/ack 幂等键；本 lane 不展开、不写 `.ics` | 一条 `FREQ=WEEKLY;BYDAY=WE` 事件在一周内 plan 出对应槽位并可重复响铃；旧五条命令逐字节 diff=0 | 2026-11-28 | — |
 | T-023 | doing | L2 P6：事件 / 旧窗口只读查询（日 / 年 / 区间 / 跨年 / 筛选）与 `.ics` 导出 | `rtc_query.py` + `list` / `show` / `export` 接线 + 筛选 / occurrence 实例展开 / 条数预算；导出复用 P2 `rtc_ics.py`；口径见 D-022 | 按日 / 年 / 区间与跨年两侧用例通过；空结果 rc=0、`--json` 纯 JSON；非法参数 rc=4、stdout 空；导出事件/周期/跨年/特殊字符读回一致；五条旧命令对当前 main 基线 SHA256 diff=0；`pwsh -File scripts/verify.ps1` → 0 | 2026-11-28 | — |
 
+| T-024 | done | `.ics` 导出 DTSTART 裸 Z 偏 8 小时、新建事件导不出、改表后 export 仍导旧值、周期窗口把当日状态写进定义（#160） | 写路径双写 `calendar/<YYYY>.ics`（新模块 `rtc_ics_sync`），`SUMMARY` 取 `title`，时区写 `TZID` 或换算正确的 UTC，周期事件 VEVENT 只表达定义，`export` 对账漂移退出 3，新增 `rebuild-ics`；legacy 影子标题由 `.ics` SUMMARY 回填 | `python -m unittest test_ics_write_path` → 0（38 例含 `TestLegacyShadowTitles`）；`export` 漂移 → 3、重建后 → 0；`pwsh -File scripts/verify.ps1` → 0 | 2026-12-07 | 2026-12-07 |
+| T-025 | done | `--now` 与生产写入共用路径，验证会真实写账本、吞掉当天提醒（#170） | 新增 `due --dry-run`：临时影子副本跑同一套判定，真实文件零写入；影子不搬 `archive/`、`.git/`、缓存，只保留自愈底稿 `routines.program-last.json`；`--help` 与 alarm-clock 技能文档加警告 | `test_due_dry_run.py` → 0（含 dry-run 前后整份工作区 SHA256 一致、坏时刻表在副本内自愈）；不带 `--dry-run` 的 `due --now` 仍可写 | 2026-12-07 | 2026-12-07 |
+| T-026 | done | 播报型提醒到点没 ack 就被记 missed，「送达即完成」与「需确认」未区分（#171） | 窗口 `ackPolicy`：`required`（缺省，行为逐字节不变）/ `none`（开火即 delivered，永不 missed）/ `optional`（未确认不记 missed，简报单列）；契约 schema + `add-window --ack-policy` + due/brief/stats/report 口径 | `test_ack_policy.py` → 0（16 例含 required 回归对照）；缺省路径既有快照/黄金测试全绿 | 2026-12-07 | 2026-12-07 |
+
 ## 待裁决台账
 
 | 编号 | 问题 | 选项 | 不裁决时的默认 |

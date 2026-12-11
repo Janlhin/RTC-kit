@@ -39,9 +39,26 @@ YYYY-MM-DD holiday   说明
 规则：
 
 - 窗口是闭区间，末次也算
-- 到 `end` 仍未确认 → 判 `missed`，不补响、不顺延
+- `ackPolicy: required`（字段省略即此缺省）到 `end` 仍未确认 → 判 `missed`，不补响、不顺延
 - 第二次及以后的响铃开头标「第 N 次」
 - **确认（`ack`）是一个状态字段，不是「删掉剩余几条任务」**
+
+### 确认策略（`ackPolicy`，可选）
+
+窗口按「要不要回话确认」分三种；字段省略 = `required`，旧 `routines.json` 不用迁移、直接能读。
+
+| 值 | 含义 | 过期未回话 |
+|---|---|---|
+| `required`（缺省） | 到点必须确认 | 记 `missed`，进漏响 / 欠着 / stats missed 维度 |
+| `none` | 播报型：念一句就行，不要求回话 | 开火即完成；永不记 missed，不进漏响 / 欠着 / missed 统计 |
+| `optional` | 确认可选：回话最好，不回也不算漏 | 未 ack 不记 missed；简报里标「未确认」，不进漏响统计 |
+
+```json
+{ "id": "noon-brief", "label": "午间一句", "start": "12:30", "end": "12:34",
+  "intervalMin": 5, "expectFires": 1, "ackPolicy": "none" }
+```
+
+- `none` / `optional` 不配 `ackHints` 也能排；配了只作展示，不会因为没回话判漏。
 
 开关：`weekendAlarms: true` / `holidayAlarms: true`（false = 该日期类型不响闹钟）。
 
@@ -91,7 +108,7 @@ cron 只能给一套触发表达式，**日期类型差异由技能按「星期 
 2. 生成窗口，`start` / `end` 补齐年月日与时区偏移（IANA 时区按当时偏移，旧固定偏移用 `{{TZ_OFFSET}}`）
 3. `expectFires` = 窗口分钟数 ÷ 间隔 + 1
 4. `planDate` = 今天，`rev` + 1
-5. 昨天遗留的 `pending` / `ringing` 判 `missed`，压一行进 `history`（保留 14 天）
+5. 昨天遗留的 `pending` / `ringing` 压一行进 `history`（保留 14 天）：`required` 判 `missed`；`none` / `optional` 不算漏响——响过记 `delivered`，没响过记 `skipped`
 6. 校验窗口数与 `expectFires` 合计，不符就别写，记一条错误
 
 **幂等**：`planDate` 已是今天且由日切生成过，直接跳过。
