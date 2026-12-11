@@ -156,7 +156,7 @@
   **P0 只读映射 / 影子投影（不改写真相源）**
   - 进入条件：本 ADR 合入；契约与写入路径零改动；现有 `routines.json` + `alarms.json` 仍是唯一真相。
   - 内容：在只读层（查询、`brief`、`.ics` 导出视图）加 Event 投影，从现有布尔字段推导五维；影子模型只算不写；附投影回旧字段的一致性自检。
-  - 机器判据：新增测试对现有 fixtures 投影五维——`uid` 非空且同一事件改期前后 `uid` 不变；`rrule` 为空与 `oneOff=true` 一一对应；`deadline` 等于 `dueDate`；`status` 映射落在允许集合内；投影与旧字段推导不一致的样例数 = 0。判据命令：`python -m unittest discover -s code/tests -p "test_event_projection.py"` 退出 0。
+  - 机器判据：新增测试对现有 fixtures 投影五维——`uid` 非空且同一事件改期前后 `uid` 不变；`rrule` 为空与 `oneOff=true` 一一对应；`deadline` 等于 `dueDate`；`status` 映射落在允许集合内；投影与旧字段推导不一致的样例数 = 0。判据命令：`python -m unittest discover -s code/tests -p "test_events_p1.py"` 退出 0（投影用例在 `TestWindowProjection`：覆盖 `rrule` 空与 `oneOff` 对应、`deadline` 等于 `dueDate`、`status` 落在允许集合、`uid` 改期前后稳定；独立的投影一致性套件从未落地，故「投影与旧字段推导不一致的样例数 = 0」一项当前没有机器判据）。
   - 回滚：删除投影模块与对应测试；旧链路无任何改动，无数据需要回退。
   - 影响面：`.ics` 导出只读消费投影；**事件级 UID 由稳定事件身份生成，不能沿用 `ocid`**（`ocid` 是 occurrence 实例身份，二者必须在投影里分开；实例级导出另走 RECURRENCE-ID 思路，本期不展开）；审计 / history 不写新表，`history.db` 不改 schema。
 
