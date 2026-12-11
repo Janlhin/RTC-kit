@@ -228,6 +228,7 @@
 - **被否决**：① 把意图字段塞进 `alarms.json`——账本由 plan 生成，cancel 失败时账本不变，意图无处可塞；② 新建一套意图告警节流——`guard.json` 已按天去重，两套口径会出现「一边报过、一边没报」；③ 意图永久有效——用户改主意后窗口会被无限期压制；④ ack 侧同款核对一并做——属 #17 P2，跨范围，单列后续提案。
 - **影响**：`code/rtc_core.py`（意图登记 / 清理 / 核对）、`code/rtc_brief.py`（status 展示）、`docs/behavior-contract.md` §5d、`docs/architecture.md`、`code/tests/`。
 - **复审条件**：ack 侧核对落地（#17 P2）时，评审本文件是否扩展为通用「用户意图簿」。
+- **复审回填（2026-12-12，只记录既有结论）**：ack 侧核对已落地——意图登记按 `kind` 分流，`INTENT_KINDS = ("cancel", "ack")` 且 `register_ack_intent` 在位（`code/rtc_core.py:864`、`:942`）。评审结论：旁路文件仍按天 TTL、仍不进契约 schema，未升级为通用意图簿；本条目「取消意图」的范围不变。
 
 ## D-015 L0/L1 中文时间解析用标准库自研，不引第三方 NLU 库
 
