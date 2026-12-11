@@ -240,6 +240,7 @@
 - **检索记录**：按「标准库 → 已有依赖 → 注册表」顺序评估；标准库 `re` + `zoneinfo` 已覆盖本轮封闭词表；仓库既有依赖（jsonschema / coverage 等）与时间解析无关；未从注册表安装任何新包。
 - **影响**：`code/rtc_nlu.py`、`code/rtc_once.py`、`code/tests/test_nlu.py`、`docs/nlu-l0-l1.md`、`docs/behavior-contract.md`、`docs/README.md`、`TASKS.md` 待补台账。
 - **复审条件**：若后续接 RRULE 周期事件、裸周几缺时刻的交互确认、或 L2 模型兜底，单独立项；开放表达不在本模块内消化。
+- **现状回填（2026-12-12，只记录既有结论）**：被采纳④「只被 `rtc_once.py` import」已不成立——事件写命令层在 `create --when` 路径惰性 import 本模块（`code/rtc_event_cmd.py:226`），隔离测试的允许清单也已含该文件（`code/tests/test_nlu.py:485`）。判定链路（`plan` / `due` / `ack` 与核心模块）仍不 import，模块级隔离边界不变。
 
 ## D-016 取消撤销的痕迹复用审计流，只恢复当天账本实例（FR-3.4）
 
