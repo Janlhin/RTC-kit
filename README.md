@@ -118,7 +118,7 @@ python code/rtc.py --workspace {{WORKSPACE_DIR}} simulate --date 2026-11-17 --js
 
 | 项 | 值 | 登记位置 |
 |---|---|---|
-| 语言 | Python 3.11 / 3.13（CI 双版本） | `.python-version`、`.github/workflows/tests.yml` |
+| 语言 | Python 3.11 / 3.13（CI 双版本） | `.python-version`（3.11）、`.github/workflows/tests.yml`（3.11 / 3.13 矩阵） |
 | 包管理 | pip + `pyproject.toml`（无 lockfile，CI 固定版本区间） | `pyproject.toml` |
 | 测试框架 | `unittest`（标准库） | `code/tests/` |
 | 覆盖率 | `coverage.py`：语句阈值在 `pyproject.toml`，分支阈值在 `scripts/check-coverage.ps1` | 两处各一条 |
