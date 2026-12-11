@@ -498,7 +498,7 @@ def _backup_status() -> dict[str, Any] | None:
 def _backup_line(backup: dict[str, Any] | None) -> str:
     """把「到底备了没」压成一行，用户不用去翻文件。"""
     if not backup:
-        return "  备份  尚未备份（python rtc.py archive backup 可手动跑一次）"
+        return "  备份  尚未备份（python rtc.py backup 可手动跑一次）"
     at = str(backup.get("at") or "")[5:16].replace("T", " ")
     written = backup.get("written", 0)
     g = backup.get("git")
